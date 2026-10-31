@@ -36,6 +36,11 @@ from tests.fake_rpc import (
 from tracker.config import STAKING_CONTRACT_ADDR
 
 
+def proof_reward(block=10000):
+    """A reward row past the closing batch: proves the batch has ended."""
+    return coinbase_tx(block, 1, "proof-%d" % block)
+
+
 class _F:
     """Wires Jobs to the FakeServer's handlers without real networking."""
 
@@ -121,7 +126,8 @@ class CatchUpTest(unittest.TestCase):
             ])
             fake.set_staged_txs([
                 [coinbase_tx(50, COINBASE_AMOUNT, "tx-cb-0")],
-                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
+                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1)
+                + [proof_reward()],
             ])
             self._pass(jobs)
             self._pass(jobs)
@@ -172,7 +178,8 @@ class CatchUpTest(unittest.TestCase):
             ])
             fake.set_staged_txs([
                 [coinbase_tx(50, COINBASE_AMOUNT, "tx-cb-0")],
-                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
+                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1)
+                + [proof_reward()],
             ])
             self._pass(jobs)
             # Realistic fixture (2026-10-19): the validator record's staker
@@ -255,6 +262,9 @@ class CatchUpTest(unittest.TestCase):
                                       T["open"] + n * 1000 + 500 + i,
                                       "tx-%d-%d" % (start, i),
                                       staker_address=a)
+            # A reward row beyond the last batch proves that batch ended.
+            db.upsert_reward(V, batch_blocks[-1] + 100, COINBASE_AMOUNT,
+                             T["open"] + 3500, "cb-proof")
             # Final ladder row (strictly after cycle-3's open/close window).
             for a, b in zip(addrs, balances):
                 per = EXP_A if a == STAKER_A else (EXP_B if a == STAKER_B else EXP_C)

@@ -774,6 +774,30 @@ class DB:
             # continue past the window edge; expand and retry.
             start = int(rows[-1]["block"])
 
+    def batch_end_proven(self, validator, last_block, gap_blocks):
+        """True when stored data proves the restake batch ending at last_block is over.
+
+        A payout burst can straddle consecutive blocks: on 2026-11-01 (cycle
+        60722) the 1,456,770 luna reward at block 65690580 was paid out as 2
+        txs at 65690630, 4 at 65690631 and 15 more at 65690632. The close then
+        saw the 65690631 slice as the newest stored data, treated that partial
+        batch as the batch end and left 15 stakers unpaid. The newest batch in
+        the table is only complete when something lies beyond it: a restake or
+        reward row past last_block + gap_blocks comes from the same
+        newest-first reward-address tx list, so seeing it proves every older
+        tx of the burst was in the same or an earlier fetch.
+        """
+        beyond = int(last_block) + int(gap_blocks)
+        if self.conn.execute(
+            "SELECT 1 FROM restake_txs WHERE validator=? AND block>? LIMIT 1",
+            (validator, beyond),
+        ).fetchone() is not None:
+            return True
+        return self.conn.execute(
+            "SELECT 1 FROM rewards WHERE validator=? AND block>? LIMIT 1",
+            (validator, beyond),
+        ).fetchone() is not None
+
     def restakes_in_window(self, validator, start_block, end_block):
         """Restakes with start_block < block <= end_block (closing batch inclusive)."""
         rows = self.conn.execute(

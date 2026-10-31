@@ -520,6 +520,17 @@ class Jobs:
                 break
 
             closed_block, batch = boundary
+            # A batch that is the newest data in the table has no proven end:
+            # its burst may continue in the next block(s). Live case 2026-11-01
+            # (cycle 60722): reward 1,456,770 luna at block 65690580 paid 2 txs
+            # at 65690630, 4 at 65690631 and 15 at 65690632; closing at 65690631
+            # left 15 stakers unpaid. Wait for a stored row beyond the gap, then
+            # close the full batch on a later poll.
+            if not self.db.batch_end_proven(
+                self.cfg.validator_addr, closed_block,
+                self.cfg.batch_gap_blocks,
+            ):
+                break
             window = self.db.restakes_in_window(
                 self.cfg.validator_addr, int(pending["opened_block"]), closed_block
             )

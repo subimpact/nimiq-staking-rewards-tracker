@@ -116,18 +116,32 @@ def closed_cycle(db):
             if c["status"] != "PENDING"]
 
 
+PROOF_BLOCK = 10000
+
+
+def proof_reward(block=PROOF_BLOCK):
+    """A stored reward well past a fixture's closing batch. Its presence is
+    what proves the batch has ended (see DB.batch_end_proven); without it the
+    newest batch in the table could still be continuing in the next block."""
+    return coinbase_tx(block, 1, "proof-%d" % block)
+
+
 def closing_restakes(amounts):
-    """Closing restake batch: all AddStake txs to the staking contract."""
-    return [staking_tx(100, v, "tx-%d" % i) for i, v in enumerate(amounts)]
+    """Closing restake batch: all AddStake txs to the staking contract, plus a
+    later reward row that proves the batch's end."""
+    return [staking_tx(100, v, "tx-%d" % i) for i, v in enumerate(amounts)] + [
+        proof_reward()
+    ]
 
 
 def closing_restakes_attributed(amounts, stakers):
     """Closing batch whose txs carry relatedAddresses naming each credited
-    staker, exactly like the production explorer RPC response."""
+    staker, exactly like the production explorer RPC response. The trailing
+    reward row proves the batch's end."""
     return [
         staking_tx(100, v, "tx-%d" % i, staker=stakers[i])
         for i, v in enumerate(amounts)
-    ]
+    ] + [proof_reward()]
 
 
 class VerifyTest(unittest.TestCase):
@@ -633,7 +647,8 @@ class VerifyTest(unittest.TestCase):
             )
             fake.set_staged_txs([
                 [coinbase_tx(50, COINBASE_AMOUNT, "tx-cb-0")],
-                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
+                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1)
+                + [proof_reward()],
             ])
             run_two_pass(jobs)
 
@@ -722,6 +737,7 @@ class VerifyTest(unittest.TestCase):
                     coinbase_tx(50, COINBASE_AMOUNT, "tx-cb-0"),
                     *spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
                     staking_tx(113, 1000, "tx-113"),
+                    proof_reward(),
                 ],
                 # pass 3: the rest of the split burst lands the NEXT ingest
                 # round, after the cycle anchor already moved to 113
@@ -807,7 +823,8 @@ class VerifyTest(unittest.TestCase):
             # burst at 100-102 with NO coinbase anywhere in the window.
             fake.set_staged_txs([
                 [],
-                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
+                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1)
+                + [proof_reward()],
             ])
             run_two_pass(jobs)
 
@@ -863,12 +880,16 @@ class VerifyTest(unittest.TestCase):
             ])
             fake.set_staged_txs([
                 [coinbase_tx(50, COINBASE_AMOUNT, "tx-cb-0")],
-                # first distribution event (closes cycle 1 at block 102)
-                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1),
+                # first distribution event (closes cycle 1 at block 102). The
+                # proof reward at 400 lies beyond cycle 1's gap AND beyond
+                # cycle 2's close (202), so it never enters a window's income.
+                spread_staking_txs([EXP_A, EXP_B, EXP_C], 100, gap=1)
+                + [proof_reward(400)],
                 # second distribution event: new coinbase + a fresh burst far
                 # past the 10-block gap (closes cycle 2 at block 202)
                 [coinbase_tx(150, COINBASE_AMOUNT, "tx-cb-1")]
-                + spread_staking_txs([exp2_a, exp2_b, exp2_c], 200, gap=1),
+                + spread_staking_txs([exp2_a, exp2_b, exp2_c], 200, gap=1)
+                + [proof_reward()],
             ])
             fake.set_staged_validators([
                 {"data": [{"total": TOTAL_LUNA, "numStakers": 3}]},
