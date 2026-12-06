@@ -157,6 +157,42 @@ class ApiTest(unittest.TestCase):
         self.assertFalse(body["stale"])
         self.assertTrue(body["ok"])
 
+    def test_health_fetch_stale_flips_ok_to_false(self):
+        # 2026-12-06: DNS SERVFAIL for 8 days, scheduler still ticking, health
+        # said ok. A fetch job failing for > 15 polls must flip ok to false.
+        now = 2_000_000_000
+        poll_ms = self.cfg.poll_seconds * 1000
+        self.server.now_ms = lambda: now
+        self.server.last_run_ms = now - 1000          # scheduler alive
+        st = self.server.status
+
+        # Recent error after an old success, inside the 15-poll window: ok.
+        st.record_ok("snapshot", now - 5 * poll_ms)
+        st.record_error("snapshot", "name resolution", now - 1000)
+        status, body = self._get("/api/health")
+        self.assertFalse(body["fetch_stale"])
+        self.assertTrue(body["ok"])
+
+        # Last success older than 15 polls and newest outcome an error: stale.
+        st.record_ok("snapshot", now - 16 * poll_ms)
+        status, body = self._get("/api/health")
+        self.assertTrue(body["fetch_stale"])
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["stale"])                # tick flag unchanged
+
+        # A success after the error clears it.
+        st.record_ok("snapshot", now - 500)
+        status, body = self._get("/api/health")
+        self.assertFalse(body["fetch_stale"])
+        self.assertTrue(body["ok"])
+
+    def test_health_reports_ingest_gap_count(self):
+        status, body = self._get("/api/health")
+        self.assertEqual(body["ingest_gaps"], 0)
+        self.db.set_meta("ingest_gaps", json.dumps([{"cursor": "x", "floor": 1}]))
+        status, body = self._get("/api/health")
+        self.assertEqual(body["ingest_gaps"], 1)
+
     def test_scheduler_job_isolation(self):
         from unittest.mock import Mock
         from tracker.api import JobStatus

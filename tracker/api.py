@@ -160,6 +160,35 @@ class Handler(BaseHTTPRequestHandler):
 
         ok = bool(db_ok and not stale)
 
+        snap = srv.status.snapshot()
+
+        # Fetch staleness (2026-12-06): the scheduler ticks even when every
+        # network fetch fails, so last_run_ms stayed fresh for 8 days of DNS
+        # SERVFAIL while health said ok. A fetch job whose newest outcome is an
+        # error and whose last success is older than 15 polls marks the
+        # tracker stale for monitors.
+        fetch_threshold_ms = 15 * poll_seconds * 1000
+        fetch_stale = False
+        for job_name in ("snapshot", "ingest"):
+            j = snap["jobs"].get(job_name) or {}
+            err_ms = j.get("last_error_ms")
+            ok_ms = j.get("last_ok_ms")
+            if err_ms is None or (ok_ms is not None and ok_ms >= err_ms):
+                continue
+            since = ok_ms if ok_ms is not None else started_at_ms
+            if since is not None and (now_ms - since) > fetch_threshold_ms:
+                fetch_stale = True
+        ok = bool(ok and not fetch_stale)
+
+        ingest_gaps = None
+        if db_ok:
+            try:
+                raw_gaps = srv.db.get_meta("ingest_gaps")
+                parsed = json.loads(raw_gaps) if raw_gaps else []
+                ingest_gaps = len(parsed) if isinstance(parsed, list) else 0
+            except Exception:
+                ingest_gaps = None
+
         reward_age = None
         restake_age = None
         snapshot_age = None
@@ -180,8 +209,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-        snap = srv.status.snapshot()
-
         return {
             "ok": ok,
             "db": srv.cfg.db_path(),
@@ -193,6 +220,8 @@ class Handler(BaseHTTPRequestHandler):
                 "snapshot": snapshot_age,
             },
             "stale": stale,
+            "fetch_stale": fetch_stale,
+            "ingest_gaps": ingest_gaps,
         }
 
     def _verify(self, params):

@@ -520,6 +520,13 @@ class Jobs:
                 break
 
             closed_block, batch = boundary
+            # Never close a window that reaches into an ingest gap the
+            # backfill has not drained yet (2026-12-06: an 8-day DNS outage
+            # left the newest pages stored above a hole; the restake-batch hop
+            # would have closed ONE cycle across the whole hole on partial
+            # data, and the backfilled rows could never be judged again).
+            if self._gap_blocks_close(closed_block):
+                break
             # A batch that is the newest data in the table has no proven end:
             # its burst may continue in the next block(s). Live case 2026-11-01
             # (cycle 60722): reward 1,456,770 luna at block 65690580 paid 2 txs
@@ -558,6 +565,25 @@ class Jobs:
 
         if self.db.latest_pending_cycle(self.cfg.validator_addr) is None:
             self._open_pending_cycle()
+
+    def _gap_blocks_close(self, closed_block):
+        """True while a registered ingest gap could hide rows that belong to
+        the batch ending at closed_block.
+
+        A gap's floor is the newest block the last good poll covered, so the
+        stored data is complete only up to the floor. The batch end is proven
+        only when the whole (closed_block, closed_block + BATCH_GAP_BLOCKS]
+        range is complete, that is closed_block + gap <= floor. Otherwise the
+        cycle stays PENDING until the backfill drains the gap (fail closed:
+        a window judged on partial data can never be re-judged)."""
+        gap_blocks = int(self.cfg.batch_gap_blocks)
+        for g in self._load_gaps():
+            floor = g.get("floor")
+            if floor is None:
+                return True
+            if closed_block + gap_blocks > int(floor):
+                return True
+        return False
 
     def _open_pending_cycle(self):
         """Open the successor cycle window.
