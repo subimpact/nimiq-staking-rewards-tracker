@@ -65,8 +65,7 @@
     "targets": {}
   },
   "jobs": {
-    "mode": "report",
-    "report_until": "2027-01-05"
+    "mode": "block"
   },
   "parity": {
     "name": "tree",
