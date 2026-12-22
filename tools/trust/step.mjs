@@ -21,6 +21,7 @@ export const KIND_MODULE = {
   pins: 'pins.mjs',
   'public-paths': 'public-paths.mjs',
   'deploy-wiring': 'deploy-wiring.mjs',
+  'build-sources': 'build-sources.mjs',
   jobs: 'jobs-check.mjs',
   'output-scan': 'output-scan.mjs',
 };

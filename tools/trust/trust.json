@@ -1,6 +1,6 @@
 {
   "schema": "trust-kit/v1",
-  "kit": "fcf336e23aec91729df6137c578c456576b4c08e",
+  "kit": "405bf8ddbee6f1e05931b7ad01dbd290b8852e3b",
   "kitVersion": 1,
   "repo": {
     "name": "nimiq-staking-rewards-tracker",
@@ -62,7 +62,8 @@
   "build": null,
   "deploy": {
     "scripts": [],
-    "targets": {}
+    "targets": {},
+    "untracked": "block"
   },
   "jobs": {
     "mode": "block"

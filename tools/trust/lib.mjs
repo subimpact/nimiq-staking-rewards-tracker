@@ -157,6 +157,28 @@ export function kitFilesNotCommitted(root = ROOT) {
   return [...new Set([...others, ...staged])].sort();
 }
 
+/**
+ * BRIEF-K8 item 2: the files that git neither tracks nor ignores (`git status --porcelain -z --untracked-files=all`):
+ * a `COPY . .` or a page build ships them. A nested git repo is one entry (`<folder>/`). Returns { ok, files } or
+ * { ok: false, error } when git status fails (the caller refuses: no count is a guess).
+ */
+export function untrackedFiles(root = ROOT) {
+  const r = run('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root, timeoutS: 120 });
+  if (r.code !== 0 || r.error) return { ok: false, error: `git status failed (exit ${r.code ?? 'none'}): ${`${r.stderr}`.trim().split('\n')[0] || r.error?.code || 'no output'}` };
+  const parts = r.stdout.split('\0');
+  const files = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const e = parts[i];
+    if (!e) continue;
+    if (e.startsWith('?? ')) files.push(e.slice(3));
+    else if (/[RC]/.test(e.slice(0, 2))) i += 1; // a rename or copy: the next field is the old path
+  }
+  return { ok: true, files: files.sort() };
+}
+
+/** A path for one output line: as it is, or as a JSON text when it holds a quote, a backslash or a control character. */
+export const shownPath = (p) => (/[\u0000-\u001f\u007f"\\]/.test(p) ? JSON.stringify(p) : p);
+
 export function gitHead(root = ROOT) {
   const r = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeoutS: 30 });
   return r.code === 0 ? r.stdout.trim() : null;

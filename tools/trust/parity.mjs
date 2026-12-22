@@ -47,7 +47,14 @@ function walk(dir, base = dir) {
 const KIT_VERIFY_LINE = /^[ \t]*"verify": "node tools\/trust\/verify\.mjs",?\r?\n/m;
 const EMPTY_SCRIPTS = /^[ \t]*"scripts": \{\r?\n[ \t]*\},?\r?\n/m;
 
+// BRIEF-K8 item 7a: in a one-line package.json init adds the compact text at the end of the object or of scripts.
+const KIT_ONE_LINE = [',"scripts":{"verify":"node tools/trust/verify.mjs"}', ',"verify":"node tools/trust/verify.mjs"'];
+
 export function withoutKitLines(text) {
+  if (!text.replace(/\s+$/, '').includes('\n')) {
+    for (const k of KIT_ONE_LINE) if (text.includes(k)) return text.replace(k, '');
+    return text;
+  }
   if (!KIT_VERIFY_LINE.test(text) && !EMPTY_SCRIPTS.test(text)) return text;
   return text.replace(KIT_VERIFY_LINE, '').replace(EMPTY_SCRIPTS, '');
 }

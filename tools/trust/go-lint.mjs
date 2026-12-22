@@ -18,12 +18,27 @@ export const CHECKS = 'SA*,U1000,ST1005,ST1016';
 export const STATICCHECK_VERSION = '2026.2.1';
 
 /** The staticcheck binary and the command that builds it, for the Go version of the first Go unit. */
+// BRIEF-K8 item 10: staticcheck 2026.2.1 builds only with go1.26 or newer. For a module below Go 1.26 the binary is
+// built with go1.26.0 and copied to go<version>/ (it still checks the module with the module's own Go).
+export const STATICCHECK_BUILD_GO = '1.26.0';
+const below = (v, min) => {
+  const a = String(v).split('.').map(Number);
+  const b = min.split('.').map(Number);
+  if (a.some((x) => Number.isNaN(x))) return false;
+  for (let i = 0; i < 3; i += 1) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) < (b[i] ?? 0);
+  return false;
+};
+
 export function staticcheckTool(trust) {
   const v = trust.units.find((u) => u.stack === 'go')?.go ?? 'unknown';
-  const build = (dir) => `GOTOOLCHAIN=go${v} GOBIN=${dir} go install honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}`;
-  if (process.env.TRUST_STATICCHECK) return { bin: process.env.TRUST_STATICCHECK, build: build('<host file toolchain_go>/go' + v) };
-  const dir = join(hostPath('toolchain_go'), `go${v}`);
-  return { bin: join(dir, 'staticcheck'), build: build(dir) };
+  const root = process.env.TRUST_STATICCHECK ? '<host file toolchain_go>' : hostPath('toolchain_go');
+  const install = (gov, dir) => `GOTOOLCHAIN=go${gov} GOBIN=${dir} go install honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}`;
+  const dir = `${root}/go${v}`;
+  const build = below(v, STATICCHECK_BUILD_GO)
+    ? `${install(STATICCHECK_BUILD_GO, `${root}/go${STATICCHECK_BUILD_GO}`)} && mkdir -p ${dir} && cp ${root}/go${STATICCHECK_BUILD_GO}/staticcheck ${dir}/staticcheck`
+    : install(v, dir);
+  if (process.env.TRUST_STATICCHECK) return { bin: process.env.TRUST_STATICCHECK, build };
+  return { bin: join(hostPath('toolchain_go'), `go${v}`, 'staticcheck'), build };
 }
 const DOC = `staticcheck findings (checks ${CHECKS}, tests included) that existed when trust-kit recorded this file. Keyed by file, code and message (no line numbers). Written only by trust-kit (init / record); never edit it by hand. It can only shrink.`;
 

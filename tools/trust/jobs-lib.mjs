@@ -968,23 +968,112 @@ function toolNet(words, kw, partial = false) {
   return { net: false, covered };
 }
 
+// BRIEF-K8 item 6: the other ways to start a process. `from subprocess import run` (also `as`), `import subprocess as
+// sp`, `subprocess.Popen` (the limit is a timeout binary, or `timeout=` on its `communicate` or `wait`), and
+// `os.system` / `os.popen` (no time limit is possible: a finding when the command is a network tool or cannot be read).
+const SUBPROCESS_FNS = ['run', 'call', 'check_output', 'check_call', 'Popen'];
+const OS_FNS = ['system', 'popen'];
+const reEsc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The names under which a Python text reaches the subprocess and os functions: { mods, fns }. */
+export function pyCallNames(text) {
+  const src = String(text ?? '');
+  const mods = { subprocess: new Set(['subprocess']), os: new Set(['os']) };
+  const fns = new Map(); // local name -> { mod, fn }
+  for (const m of src.matchAll(/^[ \t]*import[ \t]+([^\n#;]+)/gm)) {
+    for (const part of m[1].split(',')) {
+      const mm = /^\s*(\w+)\s+as\s+(\w+)\s*$/.exec(part);
+      if (mm && mods[mm[1]]) mods[mm[1]].add(mm[2]);
+    }
+  }
+  for (const m of src.matchAll(/^[ \t]*from[ \t]+(subprocess|os)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)/gm)) {
+    for (const part of m[2].replace(/#[^\n]*/g, '').replace(/[()]/g, '').split(',')) {
+      const mm = /^\s*(\w+)(?:\s+as\s+(\w+))?\s*$/.exec(part);
+      if (mm && (m[1] === 'subprocess' ? SUBPROCESS_FNS : OS_FNS).includes(mm[1])) fns.set(mm[2] ?? mm[1], { mod: m[1], fn: mm[1] });
+    }
+  }
+  return { mods, fns };
+}
+
+/** One regex per way of calling: [{ re, fnOf(match) -> { mod, fn } }]. */
+function pyCallRegexes(names) {
+  const out = [];
+  const bound = '(?<![\\w.])';
+  out.push({ re: new RegExp(`${bound}(?:${[...names.mods.subprocess].map(reEsc).join('|')})\\.(${SUBPROCESS_FNS.join('|')})\\(`), fnOf: (m) => ({ mod: 'subprocess', fn: m[1] }) });
+  out.push({ re: new RegExp(`${bound}(?:${[...names.mods.os].map(reEsc).join('|')})\\.(${OS_FNS.join('|')})\\(`), fnOf: (m) => ({ mod: 'os', fn: m[1] }) });
+  if (names.fns.size) {
+    out.push({ re: new RegExp(`${bound}(?<!\\b(?:def|class)\\s+)(${[...names.fns.keys()].map(reEsc).join('|')})\\(`), fnOf: (m) => names.fns.get(m[1]) });
+  }
+  out.push({ re: PY_HTTP, fnOf: () => ({ mod: 'http', fn: 'http' }) });
+  return out;
+}
+
+/** Popen: a `communicate` or `wait` call with `timeout=` on its process (assigned, `with ... as`, or chained). */
+function popenLimited(text, lineStart, at, call, open) {
+  const after = text.slice(open + call.length);
+  const chained = /^\s*\.(communicate|wait)\(/.exec(after);
+  if (chained) return pyHasTimeout(pyCallText(after, chained[0].length - 1));
+  const v = /(\w+)\s*=\s*$/.exec(text.slice(lineStart, at))?.[1] ?? /^\s*as\s+(\w+)/.exec(after)?.[1];
+  if (!v) return false;
+  for (const m of text.matchAll(new RegExp(`(?<![\\w.])${reEsc(v)}\\.(?:communicate|wait)\\(`, 'g'))) {
+    if (pyHasTimeout(pyCallText(text, m.index + m[0].length - 1))) return true;
+  }
+  return false;
+}
+
+/** os.system / os.popen: the command text is read as shell; a command that cannot be read counts as a network call. */
+function osCallNet(call) {
+  const lit = pyLiteral(pyArgs(call.slice(1, -1))[0] ?? '');
+  if (lit === null) return { net: true, covered: false };
+  const code = shellMessageMask(lit);
+  return { net: NET.sh.test(`${code} `), covered: COVERED.sh(code) };
+}
+
+/** Is position `at` of a Python line inside a quoted text of that line (a call named in a message is no call)? */
+function inPyText(line, at) {
+  let q = null;
+  for (let i = 0; i < at; i += 1) {
+    const c = line[i];
+    if (q) {
+      if (c === '\\') i += 1;
+      else if (c === q) q = null;
+    } else if (c === '#') return true;
+    else if (c === '"' || c === "'") q = c;
+  }
+  return q !== null;
+}
+
 /** Python network calls with no time limit: [{ line }]. The whole call, up to its closing bracket, is read. */
 export function pythonNetFaults(text) {
-  const lines = String(text).split('\n');
+  text = String(text);
+  const lines = text.split('\n');
   const starts = [0];
   for (const l of lines) starts.push(starts.at(-1) + l.length + 1);
+  const regexes = pyCallRegexes(pyCallNames(text));
   const found = [];
   lines.forEach((l, i) => {
     if (l.trim().startsWith('#')) return;
-    for (const re of [PY_SUBPROCESS, PY_HTTP]) {
-      const m = re.exec(l);
-      if (!m) continue;
-      const open = starts[i] + m.index + m[0].length - 1;
-      const call = pyCallText(text, open);
-      const r = re === PY_SUBPROCESS ? pySubprocessNet(call) : { net: true, covered: pyHasTimeout(call) };
-      if (r.net && !r.covered) found.push({ line: i + 1 });
-      break;
+    let best = null;
+    for (const r of regexes) {
+      const re = new RegExp(r.re.source, 'g');
+      for (const m of l.matchAll(re)) {
+        if (inPyText(l, m.index)) continue;
+        if (!best || m.index < best.m.index) best = { m, ...r.fnOf(m) };
+        break;
+      }
     }
+    if (!best) return;
+    const at = starts[i] + best.m.index;
+    const open = starts[i] + best.m.index + best.m[0].length - 1;
+    const call = pyCallText(text, open);
+    let r;
+    if (best.mod === 'http') r = { net: true, covered: pyHasTimeout(call) };
+    else if (best.mod === 'os') r = osCallNet(call);
+    else {
+      r = pySubprocessNet(call);
+      if (best.fn === 'Popen' && r.net && !r.covered) r.covered = popenLimited(text, starts[i], at, call, open);
+    }
+    if (r.net && !r.covered) found.push({ line: i + 1 });
   });
   return found;
 }

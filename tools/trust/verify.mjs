@@ -9,7 +9,7 @@
 // per step: ok / FAIL, name, seconds, a short count summary (the hub summary rule). Fast mode writes
 // .artifacts/verify-fast-report.json, --full writes .artifacts/verify-report.json (schema verify-report/v1,
 // atomic write). Exit 1 when any step failed.
-import { lstatSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { buildEnv, buildEnvProblem, cleanEnv, gitHead, hubSafe, kitFilesNotCommitted, parseTestCounts, readTrust, ROOT, runGroup, writeAtomic } from './lib.mjs';
@@ -235,6 +235,27 @@ async function main(argv) {
     const seconds = Math.round((Date.now() - t0) / 100) / 10;
     process.stdout.write(`${ok ? 'ok  ' : 'FAIL'}  kit-files  ${seconds} s  ${summary}\n`);
     results.push({ name: 'kit-files', ok, seconds, summary, noteCount: Math.min(nc.length, 10) });
+  }
+  // BRIEF-K8 item 7a: the package.json of the root and of each unit must parse (B7: an init wrote an invalid one, and
+  // no fast step read it). No package.json: no row.
+  if (!opts.step) {
+    const t0 = Date.now();
+    const rels = [...new Set(['.', ...(trust.units ?? []).map((u) => u.dir)])].map((d) => (d === '.' ? 'package.json' : `${d}/package.json`)).filter((f) => existsSync(join(ROOT, f)));
+    if (rels.length) {
+      const bad = [];
+      for (const f of rels) {
+        try {
+          JSON.parse(readFileSync(join(ROOT, f), 'utf8'));
+        } catch (error) {
+          bad.push(f);
+          process.stdout.write(`  package-json: ${f} does not parse (${String(error.message).split('\n')[0]}): fix it (an npm or node run of this repo fails on it)\n`);
+        }
+      }
+      const summary = hubSafe(`${bad.length} package.json files do not parse`);
+      const seconds = Math.round((Date.now() - t0) / 100) / 10;
+      process.stdout.write(`${bad.length ? 'FAIL' : 'ok  '}  package-json  ${seconds} s  ${summary}\n`);
+      results.push({ name: 'package-json', ok: !bad.length, seconds, summary, noteCount: bad.length });
+    }
   }
   const failed = results.filter((r) => !r.ok).map((r) => r.name);
   if (!opts.step) {
