@@ -1,0 +1,6 @@
+{
+  "_doc": "Caps for escape hatches in tracked source files and for the lint baseline sizes, counted by tools/trust/ratchet.mjs (trust-kit). Set to the counts at trust-kit init. Lower a cap when the count drops; never raise one.",
+  "noqa": 6,
+  "typeIgnore": 0,
+  "ruffBaseline": 12
+}

@@ -1,0 +1,24 @@
+{
+  "_doc": "Old ruff hits per file and rule code (tools/lint/ruff.toml). Written only by trust-kit (init / record); never hand-edit. It can only shrink.",
+  "files": {
+    "tests/test_api.py": {
+      "F401": 1
+    },
+    "tests/test_close_stall.py": {
+      "F401": 1,
+      "F841": 2
+    },
+    "tests/test_gap_close_guard.py": {
+      "F401": 4
+    },
+    "tests/test_ingest_walkback.py": {
+      "F841": 2
+    },
+    "tests/test_verify.py": {
+      "F401": 1
+    },
+    "tools/register_ingest_gaps.py": {
+      "F401": 1
+    }
+  }
+}

@@ -1,0 +1,289 @@
+// Shared helpers for the trust tools (written by trust-kit; do not edit, re-run `trust-kit init` to update).
+// Node built-ins only: these files run under the hub's minimal env.
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const TRUST_REL = 'tools/trust/trust.json';
+export const RULES = 'trust-kit docs/RULES.md';
+const MB = 1024 * 1024;
+
+export function readTrust(root = ROOT) {
+  const file = join(root, TRUST_REL);
+  if (!existsSync(file)) throw new Error(`${TRUST_REL} is missing: run trust-kit init <repo> --stack <s>`);
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+/**
+ * The host file (BRIEF-K6 item 1): every host path that the trust tools read comes from ONE file on the host, never
+ * from the repo: env TRUST_KIT_HOST, else /etc/trust-kit.json (installed by the orchestrator with `trust-kit
+ * host-config`). The TRUST_* env override of a key wins over the file. A missing or broken file, or a missing key,
+ * is a HostError with one line that names the file: the tools fail closed, they never guess a path.
+ */
+export const HOST_FILE = '/etc/trust-kit.json';
+export const HOST_ENV = {
+  toolchain_node: 'TRUST_NODE_TOOLCHAIN',
+  toolchain_ruff: 'TRUST_RUFF',
+  toolchain_go: 'TRUST_GO_TOOLCHAIN',
+  parity_dir: 'TRUST_PARITY_DIR',
+  ledger_dir: 'TRUST_DEPLOY_LEDGER_DIR',
+  projects_dir: 'TRUST_PROJECTS_DIR',
+  hermes_jobs: 'TRUST_HERMES_JOBS',
+  hermes_scripts: 'TRUST_HERMES_SCRIPTS',
+  cron_map: 'TRUST_CRON_MAP',
+  cron_d: 'TRUST_CROND_DIR',
+  systemd_dir: 'TRUST_SYSTEMD_DIR',
+  hub_config: 'TRUST_HUB_CONFIG',
+};
+export class HostError extends Error {}
+
+export const hostFile = () => process.env.TRUST_KIT_HOST || HOST_FILE;
+
+/** The host file as an object; throws HostError (one line, names the file) when it is missing or broken. */
+export function readHost() {
+  const file = hostFile();
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new HostError(`host file ${file} is ${error.code === 'ENOENT' ? 'missing' : `not readable (${error.code})`}: the orchestrator installs it (trust-kit host-config); env TRUST_KIT_HOST names another file`);
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    throw new HostError(`host file ${file} is not valid JSON (${String(error.message).split('\n')[0]}): fix it (trust-kit host-config prints a good one)`);
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new HostError(`host file ${file} is not a JSON object: fix it (trust-kit host-config prints a good one)`);
+  return data;
+}
+
+/** One host path: its TRUST_* env override, else the host file key (a non-empty string), else a HostError. */
+export function hostPath(key) {
+  const envName = HOST_ENV[key];
+  if (envName && process.env[envName]) return process.env[envName];
+  const data = readHost();
+  const v = data[key];
+  if (typeof v !== 'string' || !v) throw new HostError(`host file ${hostFile()} has no "${key}" (a non-empty string): add it (trust-kit host-config prints a good file)`);
+  return v;
+}
+
+export function readJsonOr(file, fallback) {
+  if (!existsSync(file)) return fallback;
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+export function writeAtomic(file, text) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}`;
+  writeFileSync(temp, text);
+  renameSync(temp, file);
+}
+
+/** Synchronous run with a timeout; never throws. */
+export function run(cmd, args, { cwd = ROOT, timeoutS = 600, env = process.env, input } = {}) {
+  const r = spawnSync(cmd, args, {
+    cwd, env, input, encoding: 'utf8', maxBuffer: 256 * MB, timeout: timeoutS * 1000, killSignal: 'SIGKILL',
+  });
+  return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.error, timedOut: r.error?.code === 'ETIMEDOUT' };
+}
+
+/**
+ * Run a command in its own process group with a timeout. On timeout the WHOLE group gets SIGKILL
+ * (the hub runner does the same). Resolves { code, out, timedOut, error }.
+ */
+export function runGroup(argv, { cwd = ROOT, timeoutS = 600, env = process.env, maxKeep = 4 * MB } = {}) {
+  return new Promise((done) => {
+    let out = '';
+    let timedOut = false;
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      done({ code: null, out: '', timedOut: false, error });
+      return;
+    }
+    const keep = (b) => {
+      out += b.toString('utf8');
+      if (out.length > maxKeep) out = out.slice(-maxKeep);
+    };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // the group is already gone
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, timeoutS * 1000);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      done({ code: null, out, timedOut, error });
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      killGroup(); // leftovers of the step (background children) go with it
+      setTimeout(() => done({ code, out, timedOut }), 50);
+    });
+  });
+}
+
+export function gitLs(root = ROOT) {
+  const r = run('git', ['ls-files', '-z'], { cwd: root, timeoutS: 120 });
+  if (r.code !== 0) throw new Error(`git ls-files failed: ${r.stderr.trim()}`);
+  return r.stdout.split('\0').filter(Boolean);
+}
+
+export function gitHead(root = ROOT) {
+  const r = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeoutS: 30 });
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+export const lastLine = (text) => String(text ?? '').trim().split('\n').filter(Boolean).slice(-1)[0] ?? '';
+const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
+
+// A pytest summary line, with or without the = signs (-q prints "179 passed, 1 warning in 9.82s"; BRIEF-K6 item 5).
+const PYTEST = /^(?:=+ )?(?:\d+ (?:passed|failed|errors?|skipped|warnings?|deselected|xfailed|xpassed|rerun)(?:, | ))+in [\d.]+s\b.*$/;
+// A plain runner line: "13 passed, 0 failed" or "=== 18 passed, 0 failed ===".
+const PLAIN = /^[=\s-]*(\d+) passed, (\d+) failed[=\s-]*$/;
+
+/**
+ * Test counts from runner output (the hub contract patterns, and the pytest -q and plain lines of BRIEF-K6 item 5).
+ * Returns { passed, failed } or null. The exit code stays the judge: a count never turns a red run green.
+ */
+export function parseTestCounts(text) {
+  const t = String(text ?? '').replace(ANSI, '').slice(-65536);
+  const v = /Tests\s+(?:(\d+) failed\s*\|\s*)?(?:(\d+) skipped\s*\|\s*)?(\d+) passed/.exec(t);
+  if (v) return { passed: Number(v[3]), failed: Number(v[1] ?? 0) };
+  const np = [...t.matchAll(/^(?:ℹ|#) pass (\d+)\s*$/gm)];
+  if (np.length) {
+    const nf = [...t.matchAll(/^(?:ℹ|#) fail (\d+)\s*$/gm)];
+    return { passed: Number(np.at(-1)[1]), failed: Number(nf.at(-1)?.[1] ?? 0) };
+  }
+  const py = t.split('\n').filter((l) => PYTEST.test(l.trim()) || /=+ .* in [\d.]+s/.test(l)).at(-1);
+  if (py) return { passed: Number(/(\d+) passed/.exec(py)?.[1] ?? 0), failed: Number(/(\d+) failed/.exec(py)?.[1] ?? 0) };
+  const ran = /Ran (\d+) tests?/.exec(t);
+  if (ran) {
+    const f = /FAILED \((?:failures=(\d+))?(?:, )?(?:errors=(\d+))?/.exec(t);
+    const failed = f ? Number(f[1] ?? 0) + Number(f[2] ?? 0) : 0;
+    return { passed: Number(ran[1]) - failed, failed };
+  }
+  const plain = t.split('\n').map((l) => PLAIN.exec(l.trim())).filter(Boolean).at(-1);
+  if (plain) return { passed: Number(plain[1]), failed: Number(plain[2]) };
+  return null;
+}
+
+/** A summary the hub accepts: at most 120 chars, ^[A-Za-z0-9 ./:,()%=+-]+$, holds a digit. */
+export function hubSafe(text, fallbackCount = 1) {
+  let s = String(text ?? '').replace(/[^A-Za-z0-9 ./:,()%=+-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!/\d/.test(s)) s = `${s} (${fallbackCount})`.trim();
+  if (s.length > 120) s = `${s.slice(0, 116).trim()} ...`;
+  if (!/\d/.test(s)) s = `${s.slice(0, 110)} (${fallbackCount})`;
+  return s;
+}
+
+/**
+ * A literal path as a glob for ESLint (minimatch): the glob characters [ ] * ? { } ( ) ! get a backslash, so
+ * `functions/s/[slug].ts` matches only that file (BRIEF-K4 items 4 and 6).
+ */
+export const globEscape = (path) => String(path).replace(/[[\]*?{}()!\\]/g, '\\$&');
+
+/**
+ * JSON with comments and trailing commas (tsconfig.json, wrangler.jsonc). Comments and commas inside strings stay
+ * ("src/**\/*.ts"). Throws like JSON.parse on other errors (BRIEF-K4 items 10 and 12).
+ */
+export function parseJsonc(text) {
+  const t = String(text);
+  let out = '';
+  for (let i = 0; i < t.length; i += 1) {
+    const c = t[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < t.length && t[j] !== '"') j += t[j] === '\\' ? 2 : 1;
+      out += t.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && t[i + 1] === '/') {
+      while (i < t.length && t[i] !== '\n') i += 1;
+      out += '\n';
+    } else if (c === '/' && t[i + 1] === '*') {
+      const end = t.indexOf('*/', i + 2);
+      i = end < 0 ? t.length : end + 1;
+      out += ' ';
+    } else out += c;
+  }
+  // Trailing commas: a comma before } or ] (strings are intact, so look only outside them).
+  let res = '';
+  for (let i = 0; i < out.length; i += 1) {
+    const c = out[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < out.length && out[j] !== '"') j += out[j] === '\\' ? 2 : 1;
+      res += out.slice(i, j + 1);
+      i = j;
+    } else if (c === ',' && /^\s*[}\]]/.test(out.slice(i + 1, i + 200))) continue;
+    else res += c;
+  }
+  return JSON.parse(res);
+}
+
+/**
+ * A line without the quoted message text of echo and printf (BRIEF-K5 item 8a): `echo "npx cache cleaned"` prints
+ * text, it does not run npx. The command words stay. Double-quoted text with $(...) or backticks stays too: the shell
+ * runs what is inside.
+ */
+export function withoutEchoText(line) {
+  return String(line).replace(/\b(echo|printf)((?:\s+-[A-Za-z]+)*)\s+(["'])((?:\\.|(?!\3)[^\\])*)\3/g,
+    (all, cmd, flags, quote, text) => (quote === '"' && /\$\(|`/.test(text) ? all : `${cmd}${flags}`));
+}
+
+/** Repo-relative posix path. */
+export const relTo = (root, p) => (p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p);
+
+/** A JSON result line for step.mjs: { ok, summary, notes, counts? }. */
+export function result(ok, summary, notes = [], extra = {}) {
+  return { ok, summary, notes, ...extra };
+}
+
+/** Why trust.json build.env is not an object of string values, or null (BRIEF-K3 item A2). */
+export function buildEnvProblem(trust) {
+  const e = trust.build?.env;
+  if (e === undefined || e === null) return null;
+  if (typeof e !== 'object' || Array.isArray(e)) return 'trust.json build.env is not an object of string values';
+  const bad = Object.keys(e).find((k) => typeof e[k] !== 'string');
+  return bad === undefined ? null : `trust.json build.env.${bad} is not a string (${JSON.stringify(e[bad])}): use a string value`;
+}
+
+/** The repo's main tree: the parent of the git common dir, so it is the same in every worktree. */
+export function repoRoot() {
+  const r = run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (r.code !== 0) throw new Error(`git rev-parse --git-common-dir failed: ${r.stderr.trim()}`);
+  return dirname(r.stdout.trim());
+}
+
+/**
+ * The build environment of parity.mjs AND of the verify --full build step (BRIEF-K4 item 1): the caller's env (or
+ * `base`), CI=1, no NODE_TEST_CONTEXT, then trust.json build.env (a repo value wins). ${KIT_REPO_ROOT} in a value is
+ * the repo's main tree (BRIEF-K3 item A2; for example GAME_ROOT=${KIT_REPO_ROOT}/../game, a sibling repo).
+ * Throws with the buildEnvProblem reason when build.env is not an object of string values. The verify tests step
+ * uses it too (BRIEF-K5 item 4), with `ci: false`: it adds build.env and keeps the caller's CI as before.
+ */
+export function buildEnv(trust, base = process.env, { ci = true } = {}) {
+  const why = buildEnvProblem(trust);
+  if (why) throw new Error(why);
+  const env = ci ? { ...base, CI: '1' } : { ...base };
+  delete env.NODE_TEST_CONTEXT;
+  const extra = Object.entries(trust.build?.env ?? {});
+  const root = extra.some(([, v]) => v.includes('${KIT_REPO_ROOT}')) ? repoRoot() : null;
+  for (const [k, v] of extra) env[k] = v.replaceAll('${KIT_REPO_ROOT}', root);
+  return env;
+}
+
+export function isMain(meta) {
+  return Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(meta.url);
+}

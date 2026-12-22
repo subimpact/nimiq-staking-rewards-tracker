@@ -1,0 +1,319 @@
+#!/usr/bin/env node
+// Build parity (Foundation v1 part 3), written by trust-kit. For tooling-only changes: the shipped output must
+// not change. It builds from the COMMITTED tree (git archive HEAD into a temp dir, with trust.json build.argv),
+// hashes every output file with the trust.json parity.blank regexes applied (cache stamps ?v=<sha>, Astro island
+// uid="...", build dates), and compares with the baseline. A site with no build hashes the archived tree minus
+// parity.strip. Not a fast verify step: batch lanes and the orchestrator run it.
+//
+//   node tools/trust/parity.mjs            compare: "PARITY OK (<n> files)" or "PARITY FAILED" + the diff, exit 1
+//   node tools/trust/parity.mjs --record   write the baseline (orchestrator only)
+// Baseline: <parity dir>/<repo>/<name>.sha (<parity dir>: env TRUST_PARITY_DIR, else the host file key parity_dir;
+// without one parity refuses: BRIEF-K6 item 1).
+// The build runs in a temp dir, so the repo (and a tracked .astro/) is not touched. Node built-ins only.
+// trust.json build.env (optional, string values) is added to the build env; ${KIT_REPO_ROOT} is the repo's main tree.
+// The temp dir is always /tmp/trust-parity-XXXXXX (mode 700), never under $TMPDIR: a build that writes a path
+// relative to a symlinked node_modules (source maps) must hash the same for every caller (BRIEF-K2 item 8).
+// trust.json parity.node_modules: "symlink" (default) links each unit's node_modules into the temp dir; "hardlink"
+// copies it with `cp -al` from its real folder (Turbopack, Next.js 16, refuses a node_modules symlink that points out
+// of the build folder) and removes the copy after the build. It refuses a source on another file system than /tmp.
+// A Next.js static export (dist mode, one _next/static/<id>/_buildManifest.js, an id of 16 or more characters): the
+// build id in paths and contents becomes @build-id@ before the hash (BRIEF-K5 item 5).
+// trust.json parity.units [{ dir, argv, out, name? }] (BRIEF-K5 item 6, a mixed repo with no root build): each unit is
+// built from the archive in its dir, and its out is hashed and compared with its own baseline <repo>/unit-<name>.sha.
+// Without parity.units nothing changes.
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import { buildEnv, buildEnvProblem, HostError, hostPath, isMain, readTrust, repoRoot, ROOT, run, writeAtomic } from './lib.mjs';
+
+// The build env helpers live in lib.mjs (verify --full uses the same env, BRIEF-K4 item 1); kept as exports here.
+export { buildEnv, buildEnvProblem, repoRoot };
+
+function walk(dir, base = dir) {
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    const st = statSync(p);
+    if (st.isDirectory()) out.push(...walk(p, base));
+    else if (st.isFile()) out.push(p.slice(base.length + 1));
+  }
+  return out;
+}
+
+// The line that `trust-kit init` adds to the root package.json, and a scripts object left empty without it
+// (init writes a new scripts object when there is none). Tree mode removes both before hashing, so the first kit
+// commit keeps the tree hash (BRIEF-K2 item 1); every other package.json byte is still hashed.
+const KIT_VERIFY_LINE = /^[ \t]*"verify": "node tools\/trust\/verify\.mjs",?\r?\n/m;
+const EMPTY_SCRIPTS = /^[ \t]*"scripts": \{\r?\n[ \t]*\},?\r?\n/m;
+
+export function withoutKitLines(text) {
+  if (!KIT_VERIFY_LINE.test(text) && !EMPTY_SCRIPTS.test(text)) return text;
+  return text.replace(KIT_VERIFY_LINE, '').replace(EMPTY_SCRIPTS, '');
+}
+
+// The deploy guard line that `trust-kit init --wire-deploy` writes into a deploy script, and the older lines that it
+// replaces. The kit test checks that these texts equal GUARD_LINE and OLD_GUARD_LINES in the kit's lib/init.mjs
+// (this file runs inside a repo, so it cannot import them). Tree mode removes each such WHOLE line (any leading
+// whitespace, its line end) from every file before hashing, so wiring a deploy script keeps the tree hash
+// (BRIEF-K3 item A1); every other byte of the script is still hashed.
+export const KIT_GUARD_LINE = 'bash "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)/tools/trust/deploy-guard.sh" || exit 1';
+export const KIT_OLD_GUARD_LINES = ['bash "$(git rev-parse --show-toplevel)/tools/trust/deploy-guard.sh" || exit 1'];
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const GUARD_LINES = new RegExp(`^[ \\t]*(?:${[KIT_GUARD_LINE, ...KIT_OLD_GUARD_LINES].map(escapeRe).join('|')})(?:\\r?\\n|$)`, 'gm');
+
+export function withoutGuardLines(text) {
+  if (!text.includes('tools/trust/deploy-guard.sh')) return text;
+  return text.replace(GUARD_LINES, '');
+}
+
+export const BUILD_ID_MARK = '@build-id@';
+const DOCTYPE = '<!DOCTYPE html>';
+const MANIFEST = /^_next\/static\/([^/]+)\/_buildManifest\.js$/;
+
+/**
+ * BRIEF-K5 item 5: the Next.js build id of a static export (random per build): the one folder name <id> of
+ * `_next/static/<id>/_buildManifest.js`, when it has 16 or more characters. Two or more ids, or a shorter id: no id,
+ * and a note says why. No manifest: { id: null, note: null }.
+ */
+export function nextBuildId(dir, files = walk(dir)) {
+  const ids = [...new Set(files.map((f) => MANIFEST.exec(f)?.[1]).filter(Boolean))].sort();
+  if (!ids.length) return { id: null, note: null };
+  if (ids.length > 1) return { id: null, note: `parity: ${ids.length} Next.js build ids (_next/static/<id>/_buildManifest.js): ${ids.join(', ')}; the ids are hashed as they are (expected exactly one)` };
+  if (ids[0].length < 16) return { id: null, note: `parity: the Next.js build id "${ids[0]}" has ${ids[0].length} characters (fewer than 16), so it is hashed as it is (a short text can occur by chance)` };
+  return { id: ids[0], note: null };
+}
+
+/**
+ * kitLines (tree mode): the root package.json kit lines and the guard lines. distKitLines (dist mode, BRIEF-K4 item 7):
+ * the kit verify line (and a scripts object left empty without it) in every package.json of the build output, for a
+ * build that copies package.json (n8n-node build). nextBuildId (dist mode, BRIEF-K5 item 5): each literal occurrence of
+ * the one Next.js build id in a file path and in file contents becomes @build-id@ before the hash. The rows are
+ * sorted by the (new) path; `rows.notes` holds the note lines.
+ */
+export function hashTree(dir, { blank = [], strip = [], kitLines = false, distKitLines = false, nextBuildId: useBuildId = false } = {}) {
+  const blanks = blank.map((b) => new RegExp(b, 'g'));
+  const strips = strip.map((s) => new RegExp(s));
+  const files = walk(dir).sort();
+  const notes = [];
+  let id = null;
+  if (useBuildId) {
+    const found = nextBuildId(dir, files);
+    id = found.id;
+    if (found.note) notes.push(found.note);
+  }
+  // Next.js (output: export) also writes the id as a comment after the doctype of each .html file, with "-" changed to
+  // "_" and cut at 24 characters (next/dist/shared/lib/segment-cache/output-export-prefetch-encoding.js
+  // insertBuildIdComment). When that form differs from the id, only this exact comment at the file start is replaced.
+  const escaped = id ? id.slice(0, 24).replace(/-/g, '_') : null;
+  const commentHead = id && escaped !== id ? `${DOCTYPE}<!--${escaped}-->` : null;
+  const rows = [];
+  for (const rel of files) {
+    if (strips.some((s) => s.test(rel))) continue;
+    let data = readFileSync(join(dir, rel)).toString('latin1');
+    if (kitLines && rel === 'package.json') data = withoutKitLines(data);
+    if (distKitLines && (rel === 'package.json' || rel.endsWith('/package.json'))) data = withoutKitLines(data);
+    if (kitLines) data = withoutGuardLines(data);
+    const shown = id ? rel.replaceAll(id, BUILD_ID_MARK) : rel;
+    if (id && commentHead && rel.endsWith('.html') && data.startsWith(commentHead)) data = `${DOCTYPE}<!--${BUILD_ID_MARK}-->${data.slice(commentHead.length)}`;
+    if (id) data = data.replaceAll(id, BUILD_ID_MARK);
+    for (const b of blanks) data = data.replace(b, (m) => m.replace(/=.*$/s, '=@').replace(/^[^=]*$/, '@'));
+    rows.push([shown, `${createHash('sha256').update(Buffer.from(data, 'latin1')).digest('hex')}  ${shown}`]);
+  }
+  if (id) rows.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  return Object.assign(rows.map((r) => r[1]), { notes });
+}
+
+export const PARITY_BASE = '/tmp/trust-parity-';
+
+export const NODE_MODULES_MODES = ['symlink', 'hardlink'];
+
+/** Why trust.json parity.node_modules is not a known mode, or null (BRIEF-K4 item 3). */
+export function nodeModulesProblem(trust) {
+  const m = trust.parity?.node_modules;
+  if (m === undefined || m === null || NODE_MODULES_MODES.includes(m)) return null;
+  return `trust.json parity.node_modules is ${JSON.stringify(m)}: use "symlink" (the default) or "hardlink"`;
+}
+
+/** Put each unit's node_modules into the temp dir (a symlink, or a cp -al copy); each copy goes into `copies`. */
+function linkNodeModules(trust, tmp, copies, build = trust.build) {
+  const mode = trust.parity?.node_modules ?? 'symlink';
+  for (const u of new Set(['.', build?.cwd ?? '.', ...(trust.units ?? []).map((x) => x.dir)])) {
+    const nm = join(ROOT, u, 'node_modules');
+    const dest = join(tmp, u, 'node_modules');
+    if (!existsSync(nm) || existsSync(dest)) continue;
+    if (mode === 'symlink') {
+      symlinkSync(nm, dest);
+      continue;
+    }
+    const src = realpathSync(nm);
+    if (statSync(src).dev !== statSync(tmp).dev) {
+      throw new Error(`trust.json parity.node_modules is "hardlink", but ${src} and /tmp are on different file systems, so cp -al cannot hard-link it: use "symlink", or keep node_modules on the /tmp file system`);
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    copies.push(dest);
+    const c = run('cp', ['-al', src, dest], { timeoutS: 900 });
+    if (c.code !== 0) throw new Error(`cp -al ${src} ${dest} failed (exit ${c.code}): ${c.stderr.trim().split('\n').slice(-2).join(' | ')}`);
+  }
+}
+
+/**
+ * BRIEF-K5 item 6: why trust.json parity.units is not a list of { dir, argv, out, name? }, or null (absent is fine).
+ * dir and out are repo-relative folders (no absolute path, no ".."); argv is a non-empty list of strings; names
+ * (name, else dir) are unique.
+ */
+export function unitsProblem(trust) {
+  const units = trust.parity?.units;
+  if (units === undefined || units === null) return null;
+  if (!Array.isArray(units) || !units.length) return 'trust.json parity.units must be a non-empty list of { "dir", "argv", "out" }';
+  const rel = (v) => typeof v === 'string' && v !== '' && !v.startsWith('/') && !v.split('/').includes('..');
+  const names = new Set();
+  for (const [i, u] of units.entries()) {
+    const at = `trust.json parity.units[${i}]`;
+    if (!u || typeof u !== 'object') return `${at} must be an object { "dir", "argv", "out" }`;
+    if (!rel(u.dir)) return `${at}: dir must be a repo-relative folder`;
+    if (!Array.isArray(u.argv) || !u.argv.length || !u.argv.every((a) => typeof a === 'string')) return `${at}: argv must be a non-empty list of strings`;
+    if (!rel(u.out)) return `${at}: out must be a repo-relative folder (the build output)`;
+    if (u.name !== undefined && (typeof u.name !== 'string' || !u.name)) return `${at}: name must be a string`;
+    const n = unitName(u);
+    if (names.has(n)) return `${at}: the unit name "${n}" is used twice (set "name")`;
+    names.add(n);
+  }
+  return null;
+}
+
+export const unitName = (u) => u.name ?? u.dir;
+
+/** Build `build` ({ argv, cwd, out }; default trust.build) from git archive HEAD and hash its output (tree mode: no argv). */
+export function buildRows(trust, build = trust.build) {
+  const why = buildEnvProblem(trust) ?? nodeModulesProblem(trust) ?? unitsProblem(trust);
+  if (why) throw new Error(why);
+  const tmp = mkdtempSync(PARITY_BASE);
+  try {
+    chmodSync(tmp, 0o700);
+    const a = run('sh', ['-c', 'git archive --format=tar HEAD | tar -x -C "$0"', tmp], { timeoutS: 300 });
+    if (a.code !== 0) throw new Error(`git archive failed: ${a.stderr.trim()}`);
+    const p = trust.parity ?? {};
+    if (!build?.argv?.length) return hashTree(tmp, { blank: p.blank ?? [], strip: p.strip ?? [], kitLines: true });
+    const env = buildEnv(trust);
+    const copies = [];
+    let b;
+    try {
+      linkNodeModules(trust, tmp, copies, build);
+      b = run(build.argv[0], build.argv.slice(1), { cwd: join(tmp, build.cwd ?? '.'), timeoutS: 1800, env });
+    } finally {
+      for (const c of copies) rmSync(c, { recursive: true, force: true }); // the hardlink copies go right after the build
+    }
+    if (b.code !== 0) throw new Error(`build failed (exit ${b.code}): ${`${b.stdout}${b.stderr}`.trim().split('\n').slice(-5).join(' | ')}`);
+    const out = join(tmp, build.out ?? 'dist');
+    if (!existsSync(out)) throw new Error(`build wrote no ${build.out ?? 'dist'}`);
+    return hashTree(out, { blank: p.blank ?? [], distKitLines: true, nextBuildId: true });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+const repoDir = (trust) => join(hostPath('parity_dir'), String(trust.repo?.name ?? 'repo').replace(/[^\w.-]/g, '_'));
+
+export function baselineFile(trust) {
+  return join(repoDir(trust), `${trust.parity?.name ?? (trust.build ? 'dist' : 'tree')}.sha`);
+}
+
+/** The baseline of one parity unit (BRIEF-K5 item 6): <repo>/unit-<name>.sha. */
+export function unitBaselineFile(trust, unit) {
+  return join(repoDir(trust), `unit-${unitName(unit).replace(/[^\w.-]/g, '_')}.sha`);
+}
+
+/** Compare rows with a baseline file: { ok, missing, gone, added }. */
+function compare(rows, file) {
+  if (!existsSync(file)) return { ok: false, missing: true, gone: [], added: [] };
+  const base = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  const now = new Set(rows);
+  const was = new Set(base);
+  const gone = base.filter((r) => !now.has(r));
+  const added = rows.filter((r) => !was.has(r));
+  return { ok: !gone.length && !added.length, missing: false, gone, added };
+}
+
+const RULE_LINE = 'A tooling-only change must not change the shipped output (trust-kit docs/RULES.md#parity). If the change is meant to change the output, the orchestrator re-records the baseline.';
+
+/** parity.units: each unit is built, recorded and compared on its own. */
+function mainUnits(trust, argv) {
+  const sha = run('git', ['rev-parse', '--short', 'HEAD']).stdout.trim();
+  let failed = 0;
+  let total = 0;
+  for (const u of trust.parity.units) {
+    const name = unitName(u);
+    const file = unitBaselineFile(trust, u);
+    const rows = buildRows(trust, { argv: u.argv, cwd: u.dir, out: u.out });
+    for (const n of rows.notes ?? []) console.log(`note  unit ${name}: ${n}`);
+    total += rows.length;
+    if (argv.includes('--record')) {
+      writeAtomic(file, `${rows.join('\n')}\n`);
+      console.log(`PARITY RECORDED: unit ${name}: ${rows.length} files at ${sha} -> ${file}`);
+      continue;
+    }
+    const c = compare(rows, file);
+    if (c.ok) console.log(`PARITY OK (unit ${name}: ${rows.length} files)`);
+    else if (c.missing) {
+      failed += 1;
+      console.log(`PARITY FAILED: unit ${name}: no baseline at ${file}: the orchestrator records it with node tools/trust/parity.mjs --record`);
+    } else {
+      failed += 1;
+      console.log(`PARITY FAILED: unit ${name}: the output of ${sha} differs from the baseline ${file}:`);
+      for (const r of c.gone.slice(0, 40)) console.log(`- ${r}`);
+      for (const r of c.added.slice(0, 40)) console.log(`+ ${r}`);
+    }
+  }
+  if (argv.includes('--record')) return 0;
+  if (failed) {
+    console.log(`PARITY FAILED: ${failed} of ${trust.parity.units.length} units. ${RULE_LINE}`);
+    return 1;
+  }
+  console.log(`PARITY OK (${total} files, ${trust.parity.units.length} units)`);
+  return 0;
+}
+
+function main(argv) {
+  const trust = readTrust();
+  repoDir(trust); // the host file first: no parity dir, no build (BRIEF-K6 item 1)
+  const unitsWhy = unitsProblem(trust);
+  if (unitsWhy) throw new Error(unitsWhy);
+  if (trust.parity?.units) return mainUnits(trust, argv);
+  const file = baselineFile(trust);
+  const rows = buildRows(trust);
+  for (const n of rows.notes ?? []) console.log(`note  ${n}`);
+  const sha = run('git', ['rev-parse', '--short', 'HEAD']).stdout.trim();
+  if (argv.includes('--record')) {
+    writeAtomic(file, `${rows.join('\n')}\n`);
+    console.log(`PARITY RECORDED: ${rows.length} files at ${sha} -> ${file}`);
+    return 0;
+  }
+  if (!existsSync(file)) {
+    console.log(`PARITY FAILED: no baseline at ${file}: the orchestrator records it with node tools/trust/parity.mjs --record`);
+    return 1;
+  }
+  const base = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  const now = new Set(rows);
+  const was = new Set(base);
+  const gone = base.filter((r) => !now.has(r));
+  const added = rows.filter((r) => !was.has(r));
+  if (!gone.length && !added.length) {
+    console.log(`PARITY OK (${rows.length} files)`);
+    return 0;
+  }
+  console.log(`PARITY FAILED: the output of ${sha} differs from the baseline ${file}:`);
+  for (const r of gone.slice(0, 40)) console.log(`- ${r}`);
+  for (const r of added.slice(0, 40)) console.log(`+ ${r}`);
+  console.log('A tooling-only change must not change the shipped output (trust-kit docs/RULES.md#parity). If the change is meant to change the output, the orchestrator re-records the baseline.');
+  return 1;
+}
+
+if (isMain(import.meta)) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.log(error instanceof HostError ? `PARITY REFUSED: ${error.message}` : `PARITY FAILED: ${error.message}`);
+    process.exitCode = 2;
+  }
+}

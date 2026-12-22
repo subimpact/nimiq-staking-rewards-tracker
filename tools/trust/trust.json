@@ -1,0 +1,90 @@
+{
+  "schema": "trust-kit/v1",
+  "kit": "e3e9744c5e8e4d857c7866c4f6c5ec5ebffdddf1",
+  "kitVersion": 1,
+  "repo": {
+    "name": "nimiq-staking-rewards-tracker",
+    "public": true
+  },
+  "stack": "python",
+  "forcedStack": null,
+  "units": [
+    {
+      "dir": ".",
+      "stack": "python"
+    }
+  ],
+  "units_extra": [],
+  "steps": {
+    "ruff": {
+      "kind": "ruff"
+    },
+    "ratchet": {
+      "kind": "ratchet"
+    },
+    "pins": {
+      "kind": "pins"
+    },
+    "public-paths": {
+      "kind": "public-paths"
+    },
+    "deploy-wiring": {
+      "kind": "deploy-wiring",
+      "mode": "block"
+    },
+    "jobs": {
+      "kind": "jobs"
+    },
+    "tests": {
+      "kind": "tests"
+    }
+  },
+  "counters": [
+    "noqa",
+    "typeIgnore",
+    "ruffBaseline"
+  ],
+  "tests": {
+    "argv": [
+      "python3",
+      "-m",
+      "pytest",
+      "-p",
+      "no:cacheprovider",
+      "tests"
+    ],
+    "cwd": ".",
+    "offline": true,
+    "fast": false,
+    "from": "the nightly hub entry (its test step)",
+    "more": []
+  },
+  "build": null,
+  "deploy": {
+    "scripts": [],
+    "targets": {}
+  },
+  "jobs": {
+    "mode": "report",
+    "report_until": "2027-01-05"
+  },
+  "parity": {
+    "name": "tree",
+    "blank": [
+      "\\?v=[0-9a-f]{7,40}",
+      " uid=\"[^\"]*\""
+    ],
+    "strip": [
+      "^tools/trust/",
+      "^tools/lint/",
+      "^AGENTS\\.md$",
+      "^ops/jobs\\.json$",
+      "^\\.gitignore$"
+    ]
+  },
+  "site": null,
+  "lint": {
+    "ignore": []
+  },
+  "known_failures": {}
+}

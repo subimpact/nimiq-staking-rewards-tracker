@@ -1,0 +1,8 @@
+# ruff config written by trust-kit (do not edit: re-run `trust-kit init` to update it). Named rules only.
+# Run through tools/trust/lint-ruff.mjs, which compares the hits with tools/lint/ruff-baseline.json
+# (old hits per file and rule). Never add a suppression comment to a product file to silence an old hit.
+extend-exclude = [".venv", "**/.venv", "venv", "**/node_modules", "**/dist", "vendor", "**/__pycache__", "tools/trust", "tools/lint"]
+force-exclude = true
+
+[lint]
+select = ["E9", "F63", "F7", "F82", "F811", "F401", "F841", "B006", "B008", "B017", "PLE"]

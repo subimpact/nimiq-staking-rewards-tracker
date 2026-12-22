@@ -1,0 +1,4 @@
+{
+  "_doc": "Lines that may keep an unpinned npx call. Each entry { path, contains, reason, debt }. An entry that matches no line fails as stale. Batch lanes pin the hits; only a line in a file the repo does not own stays here.",
+  "entries": []
+}
