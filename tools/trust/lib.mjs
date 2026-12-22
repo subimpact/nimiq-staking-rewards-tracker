@@ -140,6 +140,23 @@ export function gitLs(root = ROOT) {
   return r.stdout.split('\0').filter(Boolean);
 }
 
+/** The kit paths that must be committed (BRIEF-K7 item 9). */
+export const KIT_PATHS = ['tools/trust', 'tools/lint', 'ops/jobs.json'];
+
+/**
+ * BRIEF-K7 item 9: the kit files that are not in HEAD: untracked files (git does not ignore them) and files that are
+ * staged but not committed. A tree whose kit files are not committed is no proof of what the repo holds.
+ */
+export function kitFilesNotCommitted(root = ROOT) {
+  const split = (r) => (r.code === 0 ? r.stdout.split('\0').filter(Boolean) : []);
+  const others = split(run('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 }));
+  const hasHead = run('git', ['rev-parse', '--verify', '-q', 'HEAD'], { cwd: root, timeoutS: 30 }).code === 0;
+  const staged = split(hasHead
+    ? run('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=A', 'HEAD', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 })
+    : run('git', ['ls-files', '-z', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 }));
+  return [...new Set([...others, ...staged])].sort();
+}
+
 export function gitHead(root = ROOT) {
   const r = run('git', ['rev-parse', 'HEAD'], { cwd: root, timeoutS: 30 });
   return r.code === 0 ? r.stdout.trim() : null;
@@ -259,6 +276,19 @@ export function buildEnvProblem(trust) {
   return bad === undefined ? null : `trust.json build.env.${bad} is not a string (${JSON.stringify(e[bad])}): use a string value`;
 }
 
+/**
+ * BRIEF-K7 item 4: the caller's interpreter settings never reach a step, a test or a build: a PYTHONPATH with a module
+ * of a standard name, a PYTHONHOME of another Python, a VIRTUAL_ENV, NODE_OPTIONS and NODE_PATH change what runs. A
+ * repo that needs one of them sets it in trust.json build.env (it reaches the tests and the build). NODE_TEST_CONTEXT
+ * goes too (set when verify itself runs under node --test; it hides the child's counts).
+ */
+export const CALLER_ONLY_ENV = ['PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'NODE_OPTIONS', 'NODE_PATH', 'NODE_TEST_CONTEXT'];
+export function cleanEnv(base = process.env) {
+  const env = { ...base };
+  for (const k of CALLER_ONLY_ENV) delete env[k];
+  return env;
+}
+
 /** The repo's main tree: the parent of the git common dir, so it is the same in every worktree. */
 export function repoRoot() {
   const r = run('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']);
@@ -276,8 +306,7 @@ export function repoRoot() {
 export function buildEnv(trust, base = process.env, { ci = true } = {}) {
   const why = buildEnvProblem(trust);
   if (why) throw new Error(why);
-  const env = ci ? { ...base, CI: '1' } : { ...base };
-  delete env.NODE_TEST_CONTEXT;
+  const env = ci ? { ...cleanEnv(base), CI: '1' } : cleanEnv(base);
   const extra = Object.entries(trust.build?.env ?? {});
   const root = extra.some(([, v]) => v.includes('${KIT_REPO_ROOT}')) ? repoRoot() : null;
   for (const [k, v] of extra) env[k] = v.replaceAll('${KIT_REPO_ROOT}', root);

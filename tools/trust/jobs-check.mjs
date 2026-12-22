@@ -44,10 +44,16 @@ function findingsOf(trust, root) {
   if (shape.length) return { fatal: shape, out };
   const name = trust.repo?.name;
   const paths = repoPaths(root, name);
-  for (const e of data.jobs) for (const f of checkEntry(e, root, { paths })) out.push(`${f.file}${f.line ? `:${f.line}` : ''} ${f.message}${f.message.startsWith(f.key) ? '' : ` [${f.key}]`}`);
+  const liveRoot = trust.jobs?.live_root ?? null; // BRIEF-K7 item 7: read the scripts of this tree
+  const entryNotes = new Set(); // BRIEF-K7 item 8: one note per module folder that is not in a git repo
+  for (const e of data.jobs) {
+    const fs = checkEntry(e, root, { paths, liveRoot });
+    for (const f of fs) out.push(`${f.file}${f.line ? `:${f.line}` : ''} ${f.message}${f.message.startsWith(f.key) ? '' : ` [${f.key}]`}`);
+    for (const n of fs.notes ?? []) entryNotes.add(`note  jobs: ${n.replace(/ \[[^\]]*\]$/, '')}`);
+  }
   const listed = new Set(data.jobs.map((j) => j.key));
   const others = otherLists(root, name);
-  const info = [];
+  const info = [...entryNotes];
   for (const b of others.broken) info.push(`note  jobs: ${b.file} (the job list of ${b.repo}) does not parse (${b.error}): its owner repo fails on it; until it is fixed no job counts as listed there`);
   for (const j of data.jobs) {
     const by = listedBy(others, j.key);

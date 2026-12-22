@@ -21,7 +21,7 @@ export const SCHEMA = 'trust-jobs/v1';
 export const KEY_PREFIXES = ['hermes:', 'crontab:', 'systemd:', 'worker:', 'docker:', 'n8n:', 'hostinger:'];
 const STATUSES = ['active', 'paused', 'one-shot'];
 const OUTPUTS = ['silent-ok', 'report'];
-const KINDS = ['service', 'job'];
+const KINDS = ['service', 'job', 'deploy'];
 // A restart policy in the cadence of a service: "service (docker compose restart: unless-stopped)", "Restart=always".
 const RESTART = /\brestart\s*[:=]?\s*(always|unless-stopped|on-failure|on-abnormal|on-abort|on-watchdog)\b/i;
 
@@ -169,7 +169,9 @@ function crontabInfo(c) {
       break;
     }
   }
-  return { label, script, arg };
+  // BRIEF-K7 item 6: a launcher (cronwrap.py run ... -- '<command>') is not the job: only its command names a repo.
+  const launcher = /cronwrap\.py\s+run\b/.test(c.command) && c.command.includes(' -- ');
+  return { label, script, arg, names: launcher ? cmd : c.command };
 }
 
 function systemdCadence(dir, unit, text = '') {
@@ -325,7 +327,7 @@ export function scanLive(root, name, { owner = name } = {}) {
   const cronHits = [];
   for (const c of cronEntries) {
     const info = crontabInfo(c);
-    const hit = namesRepo(c.command, paths) || (info.script && namesRepo(readText(info.script), paths));
+    const hit = namesRepo(info.names, paths) || (info.script && namesRepo(readText(info.script), paths));
     if (!hit) continue;
     const base = `crontab:${c.from === 'crontab' ? '' : `${c.from}#`}${info.label ?? (info.script ? basename(info.script) : 'line')}`;
     cronHits.push({ c, ...info, base });
@@ -362,6 +364,18 @@ export function scanLive(root, name, { owner = name } = {}) {
     add({ key: `worker:${w.file}#${w.cron}`, name: `Worker cron ${w.cron}${w.env ? ` (env ${w.env})` : ''}`, cadence: w.cron, runs: w.main, contract: 'worker', output: 'silent-ok', report: { fields: [] }, writes: [], status: 'active' });
   }
   return { jobs, oneShots, live: jobs.filter((j) => j.status !== 'paused').map((j) => ({ key: j.key, name: j.name, ...(j.legacy ? { legacy: j.legacy } : {}) })) };
+}
+
+/**
+ * BRIEF-K7 item 7: a repo whose tree is the live script folder (trust.json jobs.live_root, for example the folder
+ * that the scheduler runs). In a worktree or a clone of it, an entry that names the live path is read from THIS tree,
+ * so a branch proves its own fix. A file that this tree does not hold is read from the live path (as before).
+ */
+export function treeFile(abs, root, liveRoot) {
+  const live = typeof liveRoot === 'string' && isAbsolute(liveRoot) ? liveRoot.replace(/\/+$/, '') : '';
+  if (!live || !abs.startsWith(`${live}/`) || realOr(root) === realOr(live)) return abs;
+  const mine = join(root, abs.slice(live.length + 1));
+  return existsSync(mine) ? mine : abs;
 }
 
 const realOr = (p) => {
@@ -404,6 +418,9 @@ export function otherLists(root, name, { projectsDir = hostPath('projects_dir') 
     if (!isFile(file)) continue;
     const real = realOr(dir);
     if (repo === name || self.has(real) || seen.has(real)) continue;
+    // A clone of this same repo (trust.json repo.name is this name, for example a deploy clone in the projects folder)
+    // is no other owner.
+    if (name && readJson(join(dir, 'tools/trust/trust.json'))?.repo?.name === name) continue;
     seen.add(real);
     const text = readText(file);
     let data;
@@ -472,7 +489,9 @@ export function validateJobsFile(data, rel = 'ops/jobs.json') {
     if (j.output !== undefined && !OUTPUTS.includes(j.output)) p.push(`${at}: output must be ${OUTPUTS.join(' or ')}`);
     if (j.writes !== undefined && !(Array.isArray(j.writes) && j.writes.every((w) => typeof w === 'string'))) p.push(`${at}: writes must be a list of tracked repo paths`);
     if (!STATUSES.includes(j.status)) p.push(`${at}: status must be ${STATUSES.join(', ')}`);
-    if (j.kind !== undefined && !KINDS.includes(j.kind)) p.push(`${at}: kind must be "service" or "job" (default: "service" for a docker: key and for a systemd: key whose cadence starts with "service")`);
+    if (j.kind !== undefined && !KINDS.includes(j.kind)) p.push(`${at}: kind must be "service", "job" or "deploy" (default: "service" for a docker: key and for a systemd: key whose cadence starts with "service")`);
+    if (j.module_dirs !== undefined && !(Array.isArray(j.module_dirs) && j.module_dirs.every((d) => typeof d === 'string' && isAbsolute(d)))) p.push(`${at}: module_dirs must be a list of absolute folders`);
+    if (j.writes_note !== undefined && typeof j.writes_note !== 'string') p.push(`${at}: writes_note must be a text (what the job publishes)`);
   });
   return p;
 }
@@ -503,8 +522,45 @@ const lang = (file, text) => {
 };
 
 const MARKER = /trust:\s*exit-checked\s+\S/;
+
+/**
+ * BRIEF-K7 item 2: a package install at run time. A lock-file install (npm ci, pnpm install --frozen-lockfile, and
+ * pip install with == pins or a -r file with == pins and hashes) is right in a deploy job (kind "deploy"); npm
+ * install, npm i, pnpm add, yarn add and an unpinned pip install are findings for every kind. `code` is a script line
+ * (in a shell script: without its message text). Returns null or the message.
+ */
+export function installFault(code, { deploy = false, dirs = [] } = {}) {
+  const RUNTIME = 'installs packages at run time: install once at deploy, with pinned versions';
+  const LOCK = ' (a deploy job that installs from its lock file: set "kind": "deploy" in ops/jobs.json; only npm ci, pnpm install --frozen-lockfile and a pinned pip install count)';
+  if (/\bnpm\s+(install|i|add)\b/.test(code) || /\bpnpm\s+add\b/.test(code) || /\byarn\s+add\b/.test(code)) return RUNTIME;
+  if (/\bnpm\s+ci\b/.test(code)) return deploy ? null : `${RUNTIME}${LOCK}`;
+  if (/\bpnpm\s+(install|i)\b/.test(code)) return deploy && /\s--frozen-lockfile\b/.test(code) ? null : `${RUNTIME}${LOCK}`;
+  const pip = /\bpip3?\s+install\b(.*)$/.exec(code);
+  if (pip) return deploy && pinnedPip(pip[1], dirs) ? null : `${RUNTIME}${LOCK}`;
+  return null;
+}
+
+/** pip install arguments: every package has ==, every -r file has only == pins with --hash, and at least one of them. */
+function pinnedPip(args, dirs) {
+  const words = String(args).replace(/["']/g, ' ').split(/\s+/).filter(Boolean);
+  let n = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    if (/^(\d?>|&>|>|<|\||&&|;|\|\|)/.test(w)) break;
+    if (w === '-r' || w === '--requirement' || /^--requirement=/.test(w)) {
+      const f = w.includes('=') ? w.split('=')[1] : words[(i += 1)];
+      const text = f ? (isAbsolute(f) ? readText(f) : dirs.map((d) => readText(join(d, f))).find((x) => x !== null)) : null;
+      const reqs = (text ?? '').replace(/\\\n/g, ' ').split('\n').map((x) => x.trim()).filter((x) => x && !x.startsWith('#'));
+      if (!text || !reqs.length || !reqs.every((x) => x.includes('==') && /--hash=\w+:/.test(x))) return false;
+      n += 1;
+    } else if (w.startsWith('-')) continue;
+    else if (w.includes('==')) n += 1;
+    else return false;
+  }
+  return n > 0;
+}
 const NET = {
-  sh: /\b(curl|wget|ssh|scp|rsync|nc|ftp)\s|\bgit\s+(clone|fetch|pull|push)\b/,
+  sh: /\b(curl|wget|ssh|scp|rsync|nc|ftp)\s|\bgit\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?)\s+)*(clone|fetch|pull|push|ls-remote)\b/,
   py: /\b(requests|httpx)\.(get|post|put|delete|head|patch|request)\(|urlopen\(|HTTPS?Connection\(|subprocess\.(run|call|check_output|check_call)\(/,
   node: /\bfetch\(|\b(execSync|spawnSync|execFileSync)\(/,
 };
@@ -514,9 +570,474 @@ const COVERED = {
   node: (ls) => /AbortSignal\.timeout|signal\s*:|timeout\s*:/.test(ls),
 };
 
-/** Check one entry against the job contract. Returns [{ file, line, message }]. */
-export function checkEntry(entry, root, { paths = [root] } = {}) {
+// ---------------------------------------------------------------------------------------------------------------
+// BRIEF-K7 item 3: network rules that name real faults only.
+
+const MSG_CMDS = new Set(['echo', 'printf']);
+const POSITIONAL = /\$(?:[@*1-9]|\{[@*1-9][^}]*\}|#)/;
+// The first words of a statement that read an argument without running it.
+const READS_ARG = new Set(['echo', 'printf', 'local', 'export', 'declare', 'readonly', 'typeset', '[', '[[', 'test', ':', 'shift', 'return', 'case']);
+
+/** Split shell code at ; && || | & outside quotes and brackets (the parts of a command list). */
+function shParts(code) {
+  const out = [];
+  let q = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < code.length; i += 1) {
+    const c = code[i];
+    if (q) {
+      if (c === '\\' && q === '"') i += 1;
+      else if (c === q) q = null;
+      continue;
+    }
+    if (c === '\\') i += 1;
+    else if (c === '"' || c === "'" || c === '`') q = c;
+    else if (c === '(') depth += 1;
+    else if (c === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && (c === ';' || c === '|' || c === '&' || c === '\n')) {
+      out.push(code.slice(start, i));
+      if ((c === '|' || c === '&' || c === ';') && code[i + 1] === c) i += 1;
+      start = i + 1;
+    }
+  }
+  out.push(code.slice(start));
+  return out.map((x) => x.trim()).filter(Boolean);
+}
+
+/**
+ * The functions of a shell script that only print or send their arguments: each part of the body that reads an
+ * argument ($1, "$@", "$*") is an echo, printf, assignment, test or a call of another such function (alert "$*" that
+ * calls dc_post "$*", whose printf "$1" goes into a pipe). A function that passes an argument to any other command
+ * (ssh "$host" "$@", python3 -c '...' "$1", eval) is no message function.
+ */
+function messageFunctions(text) {
+  const lines = String(text).split('\n');
+  const fns = new Map(); // name -> the parts of its body
+  for (let i = 0; i < lines.length; i += 1) {
+    const code = shCode(lines[i]).trim();
+    const m = /^(?:function\s+([\w.:-]+)(?:\s*\(\s*\))?|([\w.:-]+)\s*\(\s*\))\s*(\{.*)?$/.exec(code);
+    if (!m) continue;
+    let open = m[3] ?? null;
+    let j = i + 1;
+    if (open === null) {
+      while (j < lines.length && !shCode(lines[j]).trim()) j += 1;
+      const next = shCode(lines[j] ?? '').trim();
+      if (!next.startsWith('{')) continue;
+      open = next;
+      j += 1;
+    }
+    const body = [open.replace(/^\{/, '')];
+    let depth = braceDelta(open);
+    for (; depth > 0 && j < lines.length; j += 1) {
+      const c = shCode(lines[j]);
+      depth += braceDelta(c);
+      body.push(depth <= 0 ? c.replace(/\}\s*;?\s*$/, '') : c);
+    }
+    if (depth <= 0 && body.length === 1) body[0] = body[0].replace(/\}\s*;?\s*$/, '');
+    fns.set(m[1] ?? m[2], shParts(body.join('\n')));
+  }
+  const ok = new Set(fns.keys());
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const name of [...ok]) {
+      const good = fns.get(name).every((part) => {
+        if (!POSITIONAL.test(part) || /\beval\b/.test(part)) return !/\beval\b/.test(part);
+        const words = part.replace(/^(?:(?:then|do|else|if|elif|while|until|\{|\(|!)\s+)+/, '').split(/\s+/);
+        const w = words.find((x) => !ASSIGN_WORD.test(x));
+        return w === undefined || READS_ARG.has(w) || (ok.has(w) && w !== name);
+      });
+      if (!good) {
+        ok.delete(name);
+        changed = true;
+      }
+    }
+  }
+  return ok;
+}
+
+// After a quoted text, in the same statement: a pipe into a shell or xargs, or a redirect into a script file.
+const RUNS_TEXT = /^[^;]*?(?:(?<!\|)\|(?!\|)&?\s*(?:(?:sudo|env|nohup|timeout\s+(?:-\S+\s+)*\S+)\s+)*(?:\S*\/)?(?:(?:ba|da|z|k)?sh|xargs)\b|>\s*["']?[^\s"';|&]+\.(?:sh|bash|py)\b)/;
+const DECL_WORD = /^(?:local|export|readonly|declare|typeset|-\w+)$/;
+const ASSIGN_WORD = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+const KEYWORD = /^(?:then|do|else|elif|if|while|until|!|time|\{|\()$/;
+
+/**
+ * Shell text with the quoted text of a message blanked (spaces; line ends stay): the quoted arguments of echo,
+ * printf and of a function of the script that only prints or sends its arguments (alert "...", fail "..."), and the
+ * quoted value of an assignment whose variable is never run as a command. `$(...)` and backticks inside a quoted text
+ * stay: the shell runs them. Comments are blanked too; heredoc bodies stay as they are.
+ */
+export function shellMessageMask(text) {
+  const t = String(text);
+  const n = t.length;
+  const out = t.split('');
+  const fns = messageFunctions(t);
+  const blanked = [];
+  const blank = (a, b) => {
+    if (b > a) blanked.push([a, Math.min(b, n)]);
+    for (let k = a; k < b && k < n; k += 1) if (out[k] !== '\n') out[k] = ' ';
+  };
+  const runAsCommand = (name) => new RegExp(String.raw`(?:^|[;&|{(\x60]|\$\(|!\s|\b(?:if|elif|while|until|time|then|do|else|exec|eval|command|nohup|xargs|sudo)\s|\btimeout\s+(?:-\S+\s+)*\S+\s|-c\s)\s*"?\$\{?${name}\b`, 'm').test(t)
+    || new RegExp(String.raw`\beval\b[^\n]*\$\{?${name}\b`).test(t);
+  const isMessage = (prefix) => {
+    const words = prefix.trim().split(/\s+/).filter(Boolean);
+    while (words.length && KEYWORD.test(words[0])) words.shift();
+    if (!words.length) return false;
+    const cur = /\S*$/.exec(prefix)[0];
+    const head = /\s$/.test(prefix) || !cur ? words : words.slice(0, -1);
+    if (cur && ASSIGN_WORD.test(cur) && /=$/.test(cur) && head.every((w) => DECL_WORD.test(w) || ASSIGN_WORD.test(w))) {
+      return !runAsCommand(/^[A-Za-z_]\w*/.exec(cur)[0]);
+    }
+    const cmd = words.find((w) => !ASSIGN_WORD.test(w));
+    return Boolean(cmd) && (MSG_CMDS.has(cmd) || fns.has(cmd));
+  };
+  const skipHeredoc = (i, h) => {
+    let at = i;
+    while (at < n) {
+      const e = t.indexOf('\n', at);
+      const end = e < 0 ? n : e;
+      const line = t.slice(at, end);
+      at = end + 1;
+      if ((h.dash ? line.trim() : line) === h.word) break;
+    }
+    return Math.min(at, n);
+  };
+  const skipParam = (i) => {
+    let depth = 1;
+    let j = i;
+    while (j < n && depth > 0) {
+      if (t[j] === '\\') j += 1;
+      else if (t[j] === '{') depth += 1;
+      else if (t[j] === '}') depth -= 1;
+      j += 1;
+    }
+    return j;
+  };
+  function scanSingle(i, msg, ansi) {
+    let j = i + 1;
+    while (j < n && t[j] !== "'") j += ansi && t[j] === '\\' ? 2 : 1;
+    if (msg) blank(i + 1, j);
+    return j + 1;
+  }
+  function scanDouble(i, msg) {
+    let j = i + 1;
+    let seg = j;
+    while (j < n) {
+      const c = t[j];
+      if (c === '\\') j += 2;
+      else if (c === '"') {
+        if (msg) blank(seg, j);
+        return j + 1;
+      } else if (c === '$' && t[j + 1] === '(') {
+        if (msg) blank(seg, j);
+        j = scanCode(j + 2, ')');
+        seg = j;
+      } else if (c === '`') {
+        if (msg) blank(seg, j);
+        j = scanCode(j + 1, '`');
+        seg = j;
+      } else if (c === '$' && t[j + 1] === '{') j = skipParam(j + 2);
+      else j += 1;
+    }
+    if (msg) blank(seg, n);
+    return n;
+  }
+  function scanCode(i0, stop) {
+    let i = i0;
+    let depth = 0;
+    let start = i0;
+    const heredocs = [];
+    while (i < n) {
+      const c = t[i];
+      if (c === '\\') {
+        i += 2;
+        continue;
+      }
+      if (c === '\n') {
+        i += 1;
+        for (const h of heredocs.splice(0)) i = skipHeredoc(i, h);
+        start = i;
+        continue;
+      }
+      if (stop === '`' && c === '`') return i + 1;
+      if (c === '#' && (i === 0 || /[\s;&|(]/.test(t[i - 1]))) {
+        const e = t.indexOf('\n', i);
+        const end = e < 0 ? n : e;
+        blank(i, end);
+        i = end;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        i = c === "'" ? scanSingle(i, isMessage(t.slice(start, i)), false) : scanDouble(i, isMessage(t.slice(start, i)));
+        continue;
+      }
+      if (c === '$' && (t[i + 1] === "'" || t[i + 1] === '"')) {
+        const msg = isMessage(t.slice(start, i));
+        i = t[i + 1] === "'" ? scanSingle(i + 1, msg, true) : scanDouble(i + 1, msg);
+        continue;
+      }
+      if (c === '`') {
+        i = scanCode(i + 1, '`');
+        continue;
+      }
+      if (c === '$' && t[i + 1] === '(') {
+        i = scanCode(i + 2, ')');
+        continue;
+      }
+      if (c === '$' && t[i + 1] === '{') {
+        i = skipParam(i + 2);
+        continue;
+      }
+      if (c === '<' && t[i + 1] === '<' && t[i + 2] !== '<') {
+        const m = /^<<(-?)\s*(['"]?)([\w.-]+)\2/.exec(t.slice(i, i + 200));
+        if (m) {
+          heredocs.push({ dash: m[1] === '-', word: m[3] });
+          i += m[0].length;
+          continue;
+        }
+      }
+      if (stop === ')') {
+        if (c === '(') depth += 1;
+        else if (c === ')') {
+          if (depth === 0) return i + 1;
+          depth -= 1;
+        }
+      }
+      if (';&|(){}'.includes(c)) start = i + 1;
+      i += 1;
+    }
+    return n;
+  }
+  scanCode(0, null);
+  // A text that goes into a shell or a script file is code, not a message: echo "curl ..." | bash, printf '...' > x.sh.
+  // The rest of the statement is read with its own texts blanked, so a message that only names "| bash" stays blank.
+  const masked = out.join('');
+  for (const [a, b] of blanked) {
+    const e = masked.indexOf('\n', b);
+    if (RUNS_TEXT.test(masked.slice(b, e < 0 ? n : e))) for (let k = a; k < b; k += 1) out[k] = t[k];
+  }
+  return out.join('');
+}
+
+// Python: the network tools of a subprocess call (BRIEF-K7 item 3); a local docker ps, ssh-keygen or systemctl is none.
+const NET_TOOLS = new Set(['ssh', 'scp', 'sftp', 'curl', 'wget', 'rsync', 'gh', 'rclone', 'wrangler', 'npx', 'nc', 'ftp', 'oci', 'aws', 'gcloud', 'az']);
+const PY_SUBPROCESS = /\bsubprocess\.(run|call|check_output|check_call)\(/;
+const PY_HTTP = /\b(requests|httpx)\.(get|post|put|delete|head|patch|request)\(|urlopen\(|HTTPS?Connection\(/;
+
+/** The text of a Python call from its open bracket at `open` to the closing bracket (quote-aware, across lines). */
+export function pyCallText(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    const c = text[i];
+    if (c === '#') {
+      const e = text.indexOf('\n', i);
+      i = e < 0 ? text.length : e;
+    } else if (c === '"' || c === "'") {
+      const q = text.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      let j = i + q.length;
+      while (j < text.length && !text.startsWith(q, j)) j += text[j] === '\\' ? 2 : 1;
+      i = j + q.length - 1;
+    } else if ('([{'.includes(c)) depth += 1;
+    else if (')]}'.includes(c)) {
+      depth -= 1;
+      if (depth === 0) return text.slice(open, i + 1);
+    }
+  }
+  return text.slice(open);
+}
+
+/** Has the call its own `timeout=` argument with a value (not None)? A comment, a text and an inner call do not count. */
+function pyHasTimeout(call) {
+  return pyArgs(call.slice(1, -1)).some((a) => /^timeout\s*=\s*(?!None\b)\S/.test(a));
+}
+
+/** Split Python source at top-level commas (quote- and bracket-aware). */
+function pyArgs(s) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (c === '"' || c === "'") {
+      const q = s.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      let j = i + q.length;
+      while (j < s.length && !s.startsWith(q, j)) j += s[j] === '\\' ? 2 : 1;
+      i = j + q.length - 1;
+    } else if (c === '#') {
+      const e = s.indexOf('\n', i);
+      const end = e < 0 ? s.length : e;
+      s = `${s.slice(0, i)}${' '.repeat(end - i)}${s.slice(end)}`;
+      i = end;
+    } else if ('([{'.includes(c)) depth += 1;
+    else if (')]}'.includes(c)) depth -= 1;
+    else if (c === ',' && depth === 0) {
+      out.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(s.slice(start).trim());
+  return out.filter(Boolean);
+}
+
+const pyLiteral = (s) => {
+  const m = /^(?:[rRbBuU]{0,2})(["'])((?:\\.|(?!\1).)*)\1$/s.exec(String(s).trim());
+  return m ? m[2] : null;
+};
+
+/**
+ * Is a subprocess call (its text from the open bracket) a network call, and is it limited? Returns { net, covered }.
+ * The command is read from the source: a list of literal texts, a literal text (with shell=True: the whole text is
+ * read as shell), else it cannot be read and counts as a network call.
+ */
+export function pySubprocessNet(call) {
+  const args = pyArgs(call.slice(1, -1));
+  const first = args[0] ?? '';
+  const kw = pyHasTimeout(call);
+  const shell = /\bshell\s*=\s*True\b/.test(call);
+  const lit = pyLiteral(first);
+  if (lit !== null) {
+    if (shell) {
+      const code = shellMessageMask(lit);
+      return { net: NET.sh.test(`${code} `), covered: kw || COVERED.sh(code) };
+    }
+    return toolNet(lit.split(/\s+/).filter(Boolean), kw);
+  }
+  const list = /^[[(]([\s\S]*)[\])]$/.exec(first);
+  if (list) {
+    const items = pyArgs(list[1]).map(pyLiteral);
+    const words = [];
+    for (const it of items) {
+      if (it === null) break;
+      words.push(it);
+    }
+    if (!words.length) return { net: true, covered: kw };
+    // docker exec <container> <command>: the container is often a variable, so read the literal words behind it too.
+    if (words[0].split('/').pop() === 'docker' && (items.includes('exec', 1) || items.includes('run', 1))) return toolNet(items.map((x) => x ?? '$'), kw);
+    return toolNet(words, kw, words.length < items.length);
+  }
+  return { net: true, covered: kw }; // the command cannot be read from the source
+}
+
+function toolNet(words, kw, partial = false) {
+  let w = [...words];
+  let covered = kw;
+  for (;;) {
+    const b = (w[0] ?? '').split('/').pop();
+    if (b === 'timeout') {
+      covered = true;
+      w = w.slice(1);
+      while (w[0]?.startsWith('-')) w = w.slice(w[0] === '-s' || w[0] === '-k' ? 2 : 1);
+      w = w.slice(1);
+    } else if (b === 'sudo' || b === 'nice' || b === 'env') {
+      w = w.slice(1);
+      while (w[0] && (w[0].startsWith('-') || /^[A-Za-z_]\w*=/.test(w[0]))) w = w.slice(1);
+    } else break;
+  }
+  if (!w.length) return { net: partial, covered };
+  const tool = w[0].split('/').pop();
+  const sub = (skip) => {
+    for (let i = 1; i < w.length; i += 1) {
+      if (skip.includes(w[i])) i += 1;
+      else if (!w[i].startsWith('-')) return w[i];
+    }
+    return partial ? null : '';
+  };
+  if (NET_TOOLS.has(tool)) return { net: true, covered };
+  if (/^(?:ba|da|z|k)?sh$/.test(tool)) {
+    const at = w.findIndex((x) => /^-[a-z]*c$/.test(x));
+    if (at < 0) return { net: false, covered }; // a script file: its own entry checks it
+    if (w[at + 1] === undefined) return { net: true, covered }; // the command cannot be read from the source
+    const code = shellMessageMask(w[at + 1]);
+    return { net: NET.sh.test(`${code} `), covered: covered || COVERED.sh(code) };
+  }
+  if (tool === 'git') {
+    const s = sub(['-C', '-c']);
+    return { net: s === null || ['fetch', 'pull', 'push', 'clone', 'ls-remote'].includes(s), covered };
+  }
+  if (tool === 'docker') {
+    // The docker sub-command decides (docker ps, docker cp are local); `docker compose pull` reads one word more.
+    const words2 = w.slice(1).filter((x) => !x.startsWith('-'));
+    const s = ['compose', 'image', 'buildx'].includes(words2[0]) ? words2[1] : words2[0];
+    if (['exec', 'run'].includes(s)) {
+      const inner = w.findIndex((x, i) => i > 1 && (NET_TOOLS.has(x.split('/').pop()) || /^(?:\S*\/)?(?:ba|da|z|k)?sh$/.test(x)));
+      return inner < 0 ? { net: false, covered } : toolNet(w.slice(inner), covered, partial);
+    }
+    return { net: s === undefined ? partial : ['pull', 'push', 'login', 'search'].includes(s), covered };
+  }
+  return { net: false, covered };
+}
+
+/** Python network calls with no time limit: [{ line }]. The whole call, up to its closing bracket, is read. */
+export function pythonNetFaults(text) {
+  const lines = String(text).split('\n');
+  const starts = [0];
+  for (const l of lines) starts.push(starts.at(-1) + l.length + 1);
   const found = [];
+  lines.forEach((l, i) => {
+    if (l.trim().startsWith('#')) return;
+    for (const re of [PY_SUBPROCESS, PY_HTTP]) {
+      const m = re.exec(l);
+      if (!m) continue;
+      const open = starts[i] + m.index + m[0].length - 1;
+      const call = pyCallText(text, open);
+      const r = re === PY_SUBPROCESS ? pySubprocessNet(call) : { net: true, covered: pyHasTimeout(call) };
+      if (r.net && !r.covered) found.push({ line: i + 1 });
+      break;
+    }
+  });
+  return found;
+}
+
+/** The imports of a Python text that are not standard: [{ line, top }]. */
+export function pyImports(text) {
+  const found = [];
+  String(text ?? '').split('\n').forEach((l, i) => {
+    const m = /^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))/.exec(l);
+    if (!m) return;
+    const mods = m[1] ? [m[1]] : m[2].split(',').map((x) => x.trim().split(/\s+/)[0]);
+    for (const mod of mods) {
+      const top = mod.split('.')[0];
+      if (!top || STDLIB.has(top) || top.startsWith('_')) continue;
+      found.push({ line: i + 1, top });
+    }
+  });
+  return found;
+}
+
+const moduleFile = (dir, top) => [join(dir, `${top}.py`), join(dir, top, '__init__.py')].find(isFile) ?? null;
+
+/**
+ * BRIEF-K7 item 8: is `top` a module of a module_dirs folder, and does it (and each module of the same folder that it
+ * imports) import only the standard library and modules of that folder? Returns { found, problem }.
+ */
+export function moduleDirFault(top, dirs) {
+  for (const d of dirs) {
+    const first = moduleFile(d, top);
+    if (!first) continue;
+    const seen = new Set([first]);
+    const queue = [first];
+    while (queue.length) {
+      const file = queue.shift();
+      for (const imp of pyImports(readText(file))) {
+        const next = moduleFile(d, imp.top) ?? moduleFile(dirname(file), imp.top);
+        if (!next) return { found: true, problem: `${file}:${imp.line} imports ${imp.top}, which is not in the standard library or ${d}` };
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return { found: true, problem: null };
+  }
+  return { found: false, problem: null };
+}
+
+/** Check one entry against the job contract. Returns [{ file, line, message }] (and .notes: info lines). */
+export function checkEntry(entry, root, { paths = [root], liveRoot = null } = {}) {
+  const found = [];
+  const notes = [];
+  Object.defineProperty(found, 'notes', { value: notes, enumerable: false }); // BRIEF-K7 item 8: info lines
   const label = entry.key;
   const out = { push: (f) => found.push({ ...f, key: label }) };
   const service = isService(entry);
@@ -524,8 +1045,12 @@ export function checkEntry(entry, root, { paths = [root] } = {}) {
     if (!entry.runs) out.push({ file: 'ops/jobs.json', line: 0, message: `${label}: a service needs runs (the script or binary that the container or unit starts)` });
     if (!RESTART.test(String(entry.cadence ?? ''))) out.push({ file: 'ops/jobs.json', line: 0, message: `${label}: a service needs a restart policy in cadence (for example "service (docker compose restart: unless-stopped)" or "service (Restart=always)"), else a crash stops it for good` });
   }
+  // BRIEF-K7 item 2: a deploy job says what it publishes.
+  if (entry.kind === 'deploy' && entry.status !== 'paused' && !(Array.isArray(entry.writes) && entry.writes.length) && !(typeof entry.writes_note === 'string' && entry.writes_note.trim().length >= 10)) {
+    out.push({ file: 'ops/jobs.json', line: 0, message: `${label}: kind "deploy" needs writes (the tracked files it rewrites) or a writes_note that says what it publishes (for example "the dist/ build to the Pages project of the site")` });
+  }
   if (!entry.runs) return found; // an agent (prompt) job: no script to check
-  const abs = isAbsolute(entry.runs) ? entry.runs : join(root, entry.runs);
+  const abs = treeFile(isAbsolute(entry.runs) ? entry.runs : join(root, entry.runs), root, liveRoot);
   const shown = shownPath(abs, paths);
   const text = readText(abs);
   if (text === null) {
@@ -539,10 +1064,13 @@ export function checkEntry(entry, root, { paths = [root] } = {}) {
   const kind = lang(abs, text);
   const marker = MARKER.test(text);
   // pinned: nothing installed or fetched unpinned at run time
+  // BRIEF-K7 item 3: in a shell script, the quoted text of a message (echo, printf, alert "...", MSG="...") is no call.
+  const code = kind === 'sh' ? shellMessageMask(text).split('\n') : lines;
   lines.forEach((l, i) => {
-    const t = l.trim();
-    if (t.startsWith('#') || t.startsWith('//')) return;
-    if (/\bpip3?\s+install\b|\bnpm\s+(install|i|ci)\b|\bpnpm\s+(install|add)\b|\byarn\s+add\b/.test(t)) out.push({ file: shown, line: i + 1, message: `installs packages at run time: install once at deploy, with pinned versions` });
+    const t = code[i].trim();
+    if (t.startsWith('#') || t.startsWith('//') || !l.trim() || l.trim().startsWith('#')) return;
+    const inst = installFault(t, { deploy: entry.kind === 'deploy', dirs: [dirname(abs), root] });
+    if (inst) out.push({ file: shown, line: i + 1, message: inst });
     if (/\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(t)) out.push({ file: shown, line: i + 1, message: `pipes a download into a shell at run time: vendor or pin the script` });
     if (/@latest\b/.test(t)) out.push({ file: shown, line: i + 1, message: `uses @latest: pin the version` });
     else if (/\bnpx\s+(?:-\S+\s+)*[@\w][\w./-]*(?:\s|$)/.test(withoutEchoText(t)) && !/\bnpx\s+(?:-\S+\s+)*[@\w][\w./-]*@\d/.test(t)) out.push({ file: shown, line: i + 1, message: `npx with no version: pin it (npx <tool>@<version>)` });
@@ -557,27 +1085,38 @@ export function checkEntry(entry, root, { paths = [root] } = {}) {
     })();
     if (!pinnedEnv) {
       const dir = dirname(abs);
-      lines.forEach((l, i) => {
-        const m = /^\s*(?:from\s+([\w.]+)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))/.exec(l);
-        if (!m) return;
-        const mods = m[1] ? [m[1]] : m[2].split(',').map((x) => x.trim().split(/\s+/)[0]);
-        for (const mod of mods) {
-          const top = mod.split('.')[0];
-          if (!top || STDLIB.has(top) || top.startsWith('_')) continue;
-          if (existsSync(join(dir, `${top}.py`)) || existsSync(join(dir, top))) continue;
-          out.push({ file: shown, line: i + 1, message: `imports ${top}, which is not in the standard library or the script's folder: use the standard library, or name a pinned interpreter (entry.interpreter) and a requirements file with == pins (entry.requirements)` });
+      // BRIEF-K7 item 8: entry.module_dirs, absolute folders of local modules (sys.path.insert(0, '<folder>')).
+      const moduleDirs = Array.isArray(entry.module_dirs) ? entry.module_dirs.filter((d) => typeof d === 'string' && isAbsolute(d)) : [];
+      for (const d of moduleDirs) {
+        if (run('git', ['-C', d, 'rev-parse', '--show-toplevel'], { timeoutS: 30 }).code !== 0) notes.push(`module_dirs ${d} is not in a git repo: its modules have no history or review [${label}]`);
+      }
+      for (const { line, top } of pyImports(text)) {
+        if (existsSync(join(dir, `${top}.py`)) || existsSync(join(dir, top))) continue;
+        const local = moduleDirFault(top, moduleDirs);
+        if (local.found) {
+          if (local.problem) out.push({ file: shown, line, message: `imports ${top} from module_dirs, but ${local.problem}: a local module may import only the standard library and the modules of its own folder` });
+          continue;
         }
-      });
+        out.push({ file: shown, line, message: `imports ${top}, which is not in the standard library or the script's folder${moduleDirs.length ? ` or a module_dirs folder (${moduleDirs.join(', ')})` : ''}: use the standard library, list the folder of a local module in entry.module_dirs, or name a pinned interpreter (entry.interpreter) and a requirements file with == pins (entry.requirements)` });
+      }
     }
   }
   // time limit
   if (NET[kind] && entry.contract !== 'worker' && !service && !(entry.timeout_s && entry.timeout_by)) {
-    lines.forEach((l, i) => {
-      if (l.trim().startsWith('#') || l.trim().startsWith('//') || !NET[kind].test(l)) return;
-      const ctx = lines.slice(i, i + 4).join('\n');
-      const ok = kind === 'sh' ? COVERED.sh(l) : COVERED[kind](ctx);
-      if (!ok) out.push({ file: shown, line: i + 1, message: `network call with no time limit: wrap it (timeout <s> ..., timeout=, AbortSignal.timeout) or set timeout_s and timeout_by (the launcher that enforces it) in ops/jobs.json` });
-    });
+    const NO_LIMIT = 'network call with no time limit: wrap it (timeout <s> ..., timeout=, AbortSignal.timeout) or set timeout_s and timeout_by (the launcher that enforces it) in ops/jobs.json';
+    if (kind === 'py') {
+      // BRIEF-K7 item 3: only a network command, read up to the closing bracket of the call.
+      for (const f of pythonNetFaults(text)) out.push({ file: shown, line: f.line, message: NO_LIMIT });
+    } else {
+      lines.forEach((l, i) => {
+        const c = code[i];
+        if (c.trim().startsWith('#') || c.trim().startsWith('//') || !NET[kind].test(`${c} `)) return;
+        const ctx = lines.slice(i, i + 4).join('\n');
+        // Shell: each command of the line needs its own limit (timeout 5 true; curl ... has none for curl).
+        const ok = kind === 'sh' ? !shParts(c).some((x) => NET.sh.test(`${x} `) && !COVERED.sh(x)) : COVERED[kind](ctx);
+        if (!ok) out.push({ file: shown, line: i + 1, message: NO_LIMIT });
+      });
+    }
   }
   // exits non-zero on failure (BRIEF-K6 item 2: a finding names a real fault only)
   if (!marker && entry.contract !== 'worker' && !service) {
@@ -785,6 +1324,13 @@ function execsCommand(s) {
   return r !== '';
 }
 
+/** A test as a whole statement: [ ... ], [[ ... ]] or test ... (no && or || after it). */
+export function isTestCommand(s) {
+  const bare = String(s).replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""');
+  if (/&&|\|/.test(bare)) return false;
+  return /^\[\s.*\s\]$/.test(bare) || /^\[\[\s.*\s\]\]$/.test(bare) || /^test\s+\S/.test(bare);
+}
+
 const NOT_MAIN = /^(echo|printf|:|true|false|fi|done|esac|then|else|do|\}|\)|set|shift|cd|trap|sleep|wait)(\s|$)/;
 /** The statement before `<var>=$?` is the job's main command: a command (or an assignment with $( ) or backticks). */
 function isMainCommand(s) {
@@ -812,6 +1358,7 @@ export function shellExitFault(text) {
   }
   const last = st.at(-1);
   if (last && execsCommand(last.text)) return null;
+  if (last && isTestCommand(last.text)) return null; // BRIEF-K7 item 3: the last test IS the exit code
   const ex = last && /^exit\s+"?\$\{?([A-Za-z_]\w*)\}?"?$/.exec(last.text);
   if (ex) {
     const v = ex[1];

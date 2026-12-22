@@ -12,9 +12,11 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { buildEnv, buildEnvProblem, gitHead, hubSafe, parseTestCounts, readTrust, ROOT, runGroup, writeAtomic } from './lib.mjs';
+import { buildEnv, buildEnvProblem, cleanEnv, gitHead, hubSafe, kitFilesNotCommitted, parseTestCounts, readTrust, ROOT, runGroup, writeAtomic } from './lib.mjs';
 
 const USAGE = 'usage: node tools/trust/verify.mjs [--full] [--step <name>]\n';
+// trust-kit init runs the fast verify before the owner commits the kit files: only init passes this flag.
+const INIT_FLAG = '--kit-init-run';
 const FULL_ONLY = new Set(['build', 'output-scan']);
 const DEFAULT_TIMEOUT = { eslint: 900, typecheck: 900, tests: 1800, build: 1800, staticcheck: 900, 'go-vet': 600, ruff: 300 };
 const WRAP = ['unshare', '-n', '/bin/sh', '-c', '/usr/bin/ip link set lo up && exec "$0" "$@"'];
@@ -35,10 +37,9 @@ async function offlineAllowed() {
   return offlineProbe;
 }
 
+/** The environment of every step: the caller's, without its interpreter settings (lib.mjs cleanEnv, BRIEF-K7 item 4). */
 function stepEnv() {
-  const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
-  delete env.NODE_TEST_CONTEXT; // set when verify itself runs under node --test; it hides the child's counts
-  return env;
+  return { ...cleanEnv(process.env), PYTHONDONTWRITEBYTECODE: '1' };
 }
 
 async function stepTests(trust, step, notes, timeoutS) {
@@ -179,10 +180,11 @@ export async function runStep(trust, name, step, full) {
 }
 
 async function main(argv) {
-  const opts = { full: false, step: null };
+  const opts = { full: false, step: null, initRun: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--full') opts.full = true;
+    else if (a === INIT_FLAG) opts.initRun = true;
     else if (a === '--step' && argv[i + 1]) {
       opts.step = argv[i + 1];
       i += 1;
@@ -221,6 +223,18 @@ async function main(argv) {
     process.stdout.write(`${res.ok ? 'ok  ' : 'FAIL'}  ${name}  ${seconds} s  ${res.summary}\n`);
     results.push({ name, ok: res.ok, seconds, summary: res.summary, noteCount: res.notes.length }); // the full count (K5 item 8c)
     if (res.counts) counts = { ...counts, ...res.counts };
+  }
+  // BRIEF-K7 item 9: a kit file that is not committed fails verify (a green run must prove the committed repo).
+  if (!opts.step) {
+    const t0 = Date.now();
+    const nc = kitFilesNotCommitted();
+    const ok = nc.length === 0 || opts.initRun;
+    for (const f of nc.slice(0, 10)) process.stdout.write(`  ${opts.initRun ? 'note  ' : ''}kit-files: ${f} is not committed: commit the kit files (git add tools/trust tools/lint ops/jobs.json, then git commit)\n`);
+    if (nc.length > 10) process.stdout.write(`  ... and ${nc.length - 10} more\n`);
+    const summary = hubSafe(nc.length ? `${nc.length} kit files not committed${opts.initRun ? ' (init run)' : ''}` : '0 kit files not committed');
+    const seconds = Math.round((Date.now() - t0) / 100) / 10;
+    process.stdout.write(`${ok ? 'ok  ' : 'FAIL'}  kit-files  ${seconds} s  ${summary}\n`);
+    results.push({ name: 'kit-files', ok, seconds, summary, noteCount: Math.min(nc.length, 10) });
   }
   const failed = results.filter((r) => !r.ok).map((r) => r.name);
   if (!opts.step) {

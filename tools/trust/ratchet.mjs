@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { gitLs, isMain, readJsonOr, readTrust, result, ROOT, writeAtomic } from './lib.mjs';
+import { gitLs, isMain, readJsonOr, readTrust, result, ROOT, run, TRUST_REL, writeAtomic } from './lib.mjs';
 
 export const CAPS_REL = 'tools/trust/ratchet-caps.json';
 const SELF_REL = 'tools/trust/ratchet.mjs';
@@ -124,6 +124,95 @@ export function compareCaps(counts, caps, files = {}) {
   return { failures, reminders };
 }
 
+const isCapKey = (k) => !k.startsWith('_') && k !== 'floors';
+const short = (c) => (c ? c.slice(0, 7) : 'the working tree');
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * trust.json cap_raises (BRIEF-K7 item 1): [{ key, to, reason, date }], a raise that the owner accepts. Returns
+ * { entries, problems }: a bad entry is a problem (fail closed), never a silent accept.
+ */
+export function capRaises(trust) {
+  const list = trust?.cap_raises;
+  if (list === undefined) return { entries: [], problems: [] };
+  if (!Array.isArray(list)) return { entries: [], problems: [`${TRUST_REL} cap_raises is not a list of { key, to, reason, date }`] };
+  const entries = [];
+  const problems = [];
+  list.forEach((e, i) => {
+    const at = `${TRUST_REL} cap_raises[${i}]`;
+    if (!e || typeof e !== 'object' || Array.isArray(e)) problems.push(`${at} is not an object { key, to, reason, date }`);
+    else if (typeof e.key !== 'string' || !e.key) problems.push(`${at}: key must be a counter name`);
+    else if (!Number.isInteger(e.to)) problems.push(`${at}: to must be the new cap (an integer)`);
+    else if (typeof e.reason !== 'string' || e.reason.trim().length < 10) problems.push(`${at}: reason must say why (10 or more characters)`);
+    else if (typeof e.date !== 'string' || !DATE.test(e.date)) problems.push(`${at}: date must be YYYY-MM-DD`);
+    else entries.push(e);
+  });
+  return { entries, problems };
+}
+
+const git = (root, args) => run('git', args, { cwd: root, timeoutS: 60 });
+function jsonAt(root, rev, rel) {
+  const r = git(root, ['show', `${rev}:${rel}`]);
+  if (r.code !== 0) return undefined;
+  try {
+    return JSON.parse(r.stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * BRIEF-K7 item 1: a cap must never go up. The caps of every commit on this branch that changed the caps file (oldest
+ * first), then the working tree (a change that is not committed), give the lowest cap of each key. A cap that is above
+ * that lowest value fails, with the key, both values and the commit. A raise counts as accepted only when the same
+ * commit (or the working tree) also changes `kit` in trust.json (a kit update with a new rule), or when trust.json
+ * cap_raises has { key, to } with `to` equal to the raised cap; an accepted raise starts a new lowest value.
+ * A shallow clone, or a caps file that no commit holds yet: a note (no history to compare). Returns { failures, notes }.
+ */
+export function capHistory(root, caps, trust) {
+  const failures = [];
+  const notes = [];
+  const { entries, problems } = capRaises(trust);
+  for (const p of problems) failures.push(`ratchet: ${p}: fix it or remove it (see trust-kit docs/RULES.md#ratchet)`);
+  for (const e of entries) notes.push(`note  ratchet: cap raise accepted by ${TRUST_REL} cap_raises: ${e.key} to ${e.to} (${e.date}): ${e.reason.trim()}${caps[e.key] === e.to ? '' : ` (the cap is now ${caps[e.key]}: remove the entry when no commit needs it)`}`);
+  if (git(root, ['rev-parse', '--is-shallow-repository']).stdout.trim() === 'true') {
+    notes.push(`note  ratchet: shallow clone: the cap history of ${CAPS_REL} is not checked (a full clone checks it)`);
+    return { failures, notes };
+  }
+  const log = git(root, ['log', '--format=%H %P', '--reverse', '--topo-order', 'HEAD', '--', CAPS_REL]);
+  const commits = log.code === 0 ? log.stdout.split('\n').filter(Boolean).map((l) => l.split(' ')) : [];
+  if (!commits.length) {
+    notes.push(`note  ratchet: no commit holds ${CAPS_REL} yet: the cap history starts with the first commit`);
+    return { failures, notes };
+  }
+  const kitOf = (t) => (t && typeof t === 'object' ? t.kit ?? null : null);
+  const states = commits.map(([c, parent]) => ({
+    commit: c,
+    caps: jsonAt(root, c, CAPS_REL),
+    kitChanged: kitOf(jsonAt(root, c, TRUST_REL)) !== kitOf(parent ? jsonAt(root, parent, TRUST_REL) : null),
+  }));
+  const head = jsonAt(root, 'HEAD', CAPS_REL);
+  if (JSON.stringify(head) !== JSON.stringify(caps)) {
+    states.push({ commit: null, caps, kitChanged: kitOf(trust) !== kitOf(jsonAt(root, 'HEAD', TRUST_REL)) });
+  }
+  if (states.length < 2) notes.push(`note  ratchet: one commit holds ${CAPS_REL}: no earlier cap to compare yet`);
+  const low = {};
+  for (const s of states) {
+    if (!s.caps || typeof s.caps !== 'object' || Array.isArray(s.caps)) continue; // a commit whose caps file did not parse
+    for (const [k, v] of Object.entries(s.caps)) {
+      if (!isCapKey(k) || !Number.isInteger(v)) continue;
+      const was = low[k];
+      if (!was || v < was.value) low[k] = { value: v, commit: s.commit };
+      else if (v > was.value && (s.kitChanged || entries.some((e) => e.key === k && e.to === v))) low[k] = { value: v, commit: s.commit };
+    }
+  }
+  for (const [k, v] of Object.entries(caps)) {
+    if (!isCapKey(k) || !Number.isInteger(v) || !low[k] || v <= low[k].value) continue;
+    failures.push(`ratchet: ${k}: the cap ${v} is above ${low[k].value}, the lowest cap of an earlier commit (${short(low[k].commit)}): never raise a cap: set it back to ${low[k].value}. A kit update that finds old problems raises it in the commit that changes trust.json kit, or the owner adds trust.json cap_raises { "key": "${k}", "to": ${v}, "reason": "...", "date": "YYYY-MM-DD" } (see trust-kit docs/RULES.md#ratchet)`);
+  }
+  return { failures, notes };
+}
+
 const DOC = 'Caps for escape hatches in tracked source files and for the lint baseline sizes, counted by tools/trust/ratchet.mjs (trust-kit). Set to the counts at trust-kit init. Lower a cap when the count drops; never raise one.';
 
 export function initCaps(trust = readTrust(), root = ROOT) {
@@ -143,8 +232,10 @@ export async function runStep({ trust }) {
   const caps = JSON.parse(readFileSync(capsFile, 'utf8'));
   const { counts, files } = countEscapeHatches(trust);
   const { failures, reminders } = compareCaps(counts, caps, files);
-  const notes = [...failures.map((f) => `ratchet: ${f.message}`), ...reminders.map((r) => `note  ratchet: ${r.message}`)];
-  return result(failures.length === 0, `${failures.length} above cap, ${reminders.length} below cap, ${Object.keys(counts).length} counters`, notes, { counts });
+  const hist = capHistory(ROOT, caps, trust);
+  const notes = [...failures.map((f) => `ratchet: ${f.message}`), ...hist.failures, ...reminders.map((r) => `note  ratchet: ${r.message}`), ...hist.notes];
+  const raised = hist.failures.length ? `, ${hist.failures.length} caps raised` : '';
+  return result(failures.length + hist.failures.length === 0, `${failures.length} above cap, ${reminders.length} below cap${raised}, ${Object.keys(counts).length} counters`, notes, { counts });
 }
 
 if (isMain(import.meta)) {

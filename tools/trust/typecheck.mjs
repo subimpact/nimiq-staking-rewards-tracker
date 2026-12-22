@@ -70,6 +70,26 @@ export function projectsOf(tsconfig, seen = new Set(), skipped = []) {
   return out;
 }
 
+/**
+ * BRIEF-K7 item 10e: an Astro unit's types depend on the git-ignored .astro/ folder (content collections, astro:env),
+ * so the count was not the same in a fresh worktree and after a build. The repo's own `astro sync` writes .astro/
+ * before each tsc run (telemetry off), so both give the same count. With no astro binary in node_modules: a note.
+ * A sync that changes a file outside .astro/ is named in a note (the kit changes no product file itself).
+ */
+function astroSync(u, notes) {
+  const bin = [u.dir, '.'].map((d) => join(ROOT, d, 'node_modules/.bin/astro')).find((p) => existsSync(p));
+  if (!bin) {
+    notes.push(`note  typecheck: ${u.dir}: no node_modules/.bin/astro, so astro sync did not run: the count can differ with and without .astro/ (install the dependencies)`);
+    return;
+  }
+  const status = () => new Set(run('git', ['status', '--porcelain', '--untracked-files=all'], { timeoutS: 60 }).stdout.split('\n').filter(Boolean));
+  const before = status();
+  const r = run(bin, ['sync'], { cwd: join(ROOT, u.dir), timeoutS: 300, env: { ...process.env, ASTRO_TELEMETRY_DISABLED: '1' } });
+  if (r.code !== 0) notes.push(`note  typecheck: ${u.dir}: astro sync failed (exit ${r.code ?? 'none'}): ${`${r.stdout}${r.stderr}`.trim().split('\n').slice(-1)[0] ?? ''}`);
+  const changed = [...status()].filter((l) => !before.has(l) && !/(^|\/)\.astro\//.test(l.slice(3)));
+  if (changed.length) notes.push(`note  typecheck: ${u.dir}: astro sync changed ${changed.map((l) => l.slice(3)).join(', ')}: commit the file or git-ignore it`);
+}
+
 /** Run tsc for every unit. Returns { findings, problems }. */
 export function runTsc(trust) {
   const findings = [];
@@ -81,6 +101,7 @@ export function runTsc(trust) {
       problems.push(`typecheck: toolchain missing: ${tsc.dir}; run: ask the orchestrator to install the kit toolchains (host file toolchain_node)`);
       continue;
     }
+    if (u.stack === 'astro') astroSync(u, notes);
     const skipped = [];
     for (const p of projectsOf(u.tsconfig, new Set(), skipped)) tscOne(tsc, p, findings, problems);
     if (skipped.length) notes.push(`note  typecheck: ${u.tsconfig} references ${skipped.length} composite projects (${skipped.join(', ')}): tsc -p cannot check them without their built references, so the kit does not check them (the repo's own tsc --build does)`);

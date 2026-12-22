@@ -91,7 +91,7 @@ export function nextBuildId(dir, files = walk(dir)) {
  * the one Next.js build id in a file path and in file contents becomes @build-id@ before the hash. The rows are
  * sorted by the (new) path; `rows.notes` holds the note lines.
  */
-export function hashTree(dir, { blank = [], strip = [], kitLines = false, distKitLines = false, nextBuildId: useBuildId = false } = {}) {
+export function hashTree(dir, { blank = [], strip = [], kitLines = false, distKitLines = false, nextBuildId: useBuildId = false, tmpNames = [] } = {}) {
   const blanks = blank.map((b) => new RegExp(b, 'g'));
   const strips = strip.map((s) => new RegExp(s));
   const files = walk(dir).sort();
@@ -117,6 +117,7 @@ export function hashTree(dir, { blank = [], strip = [], kitLines = false, distKi
     const shown = id ? rel.replaceAll(id, BUILD_ID_MARK) : rel;
     if (id && commentHead && rel.endsWith('.html') && data.startsWith(commentHead)) data = `${DOCTYPE}<!--${BUILD_ID_MARK}-->${data.slice(commentHead.length)}`;
     if (id) data = data.replaceAll(id, BUILD_ID_MARK);
+    for (const t of tmpNames) data = data.replaceAll(t, TMP_MARK); // BRIEF-K7 item 10b: the temp folder of this run
     for (const b of blanks) data = data.replace(b, (m) => m.replace(/=.*$/s, '=@').replace(/^[^=]*$/, '@'));
     rows.push([shown, `${createHash('sha256').update(Buffer.from(data, 'latin1')).digest('hex')}  ${shown}`]);
   }
@@ -125,6 +126,20 @@ export function hashTree(dir, { blank = [], strip = [], kitLines = false, distKi
 }
 
 export const PARITY_BASE = '/tmp/trust-parity-';
+// BRIEF-K7 item 10b: a build that writes its absolute build folder into the output (the Cloudflare adapter writes
+// dist/client/wrangler.json with configPath) hashes the same in every run: the temp folder name becomes this mark.
+// It is "@", the text that the hand-set parity.blank "/tmp/trust-parity-[A-Za-z0-9]+" of B6 gave, so a baseline
+// recorded with that blank stays valid.
+export const TMP_MARK = '@';
+// BRIEF-K7 item 10c: trust.json parity.offline true: the build runs with no network (unshare -n, loopback up), so a
+// build that reads live data falls back to its fixed offline data in every run.
+const OFFLINE_WRAP = ['unshare', '-n', '/bin/sh', '-c', '/usr/bin/ip link set lo up && exec "$0" "$@"'];
+
+/** Why trust.json parity.offline is not true or false, or null (absent is false). */
+export function offlineProblem(trust) {
+  const o = trust.parity?.offline;
+  return o === undefined || o === null || typeof o === 'boolean' ? null : `trust.json parity.offline is ${JSON.stringify(o)}: use true (build with no network) or false`;
+}
 
 export const NODE_MODULES_MODES = ['symlink', 'hardlink'];
 
@@ -186,8 +201,14 @@ export const unitName = (u) => u.name ?? u.dir;
 
 /** Build `build` ({ argv, cwd, out }; default trust.build) from git archive HEAD and hash its output (tree mode: no argv). */
 export function buildRows(trust, build = trust.build) {
-  const why = buildEnvProblem(trust) ?? nodeModulesProblem(trust) ?? unitsProblem(trust);
+  const why = buildEnvProblem(trust) ?? nodeModulesProblem(trust) ?? unitsProblem(trust) ?? offlineProblem(trust);
   if (why) throw new Error(why);
+  let argv = build?.argv ?? [];
+  if (trust.parity?.offline === true && argv.length) {
+    const probe = run(OFFLINE_WRAP[0], [...OFFLINE_WRAP.slice(1), 'true'], { timeoutS: 30 });
+    if (probe.code !== 0) throw new Error(`trust.json parity.offline is true, but unshare -n does not work here (exit ${probe.code ?? 'none'}: ${`${probe.stderr}`.trim().split('\n')[0]}): run parity where it works (the orchestrator's namespace wrapper), or set parity.offline to false`);
+    argv = [...OFFLINE_WRAP, ...argv];
+  }
   const tmp = mkdtempSync(PARITY_BASE);
   try {
     chmodSync(tmp, 0o700);
@@ -200,14 +221,14 @@ export function buildRows(trust, build = trust.build) {
     let b;
     try {
       linkNodeModules(trust, tmp, copies, build);
-      b = run(build.argv[0], build.argv.slice(1), { cwd: join(tmp, build.cwd ?? '.'), timeoutS: 1800, env });
+      b = run(argv[0], argv.slice(1), { cwd: join(tmp, build.cwd ?? '.'), timeoutS: 1800, env });
     } finally {
       for (const c of copies) rmSync(c, { recursive: true, force: true }); // the hardlink copies go right after the build
     }
     if (b.code !== 0) throw new Error(`build failed (exit ${b.code}): ${`${b.stdout}${b.stderr}`.trim().split('\n').slice(-5).join(' | ')}`);
     const out = join(tmp, build.out ?? 'dist');
     if (!existsSync(out)) throw new Error(`build wrote no ${build.out ?? 'dist'}`);
-    return hashTree(out, { blank: p.blank ?? [], distKitLines: true, nextBuildId: true });
+    return hashTree(out, { blank: p.blank ?? [], distKitLines: true, nextBuildId: true, tmpNames: [...new Set([tmp, realpathSync(tmp)])] });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
