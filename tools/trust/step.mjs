@@ -42,7 +42,7 @@ async function main(argv) {
 
 try {
   const res = await main(process.argv.slice(2));
-  process.stdout.write(`${JSON.stringify({ ok: Boolean(res.ok), summary: res.summary, notes: res.notes ?? [], counts: res.counts })}\n`);
+  process.stdout.write(`${JSON.stringify({ ok: Boolean(res.ok), summary: res.summary, notes: res.notes ?? [], counts: res.counts, repo_writes: res.repoWrites })}\n`);
 } catch (error) {
   // BRIEF-K6 item 1: a missing or broken host file is one clear line that names the file, and the step fails
   // (also in report mode: verify never reads it as ok).

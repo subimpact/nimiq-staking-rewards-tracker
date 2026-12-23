@@ -87,6 +87,44 @@ export function allowProblem(allow) {
   return null;
 }
 
+const NAME_IDS = new Set(['cloudflare-api-token-name', 'github-api-token-name', 'github-token-name', 'matrix-access-token-name']);
+const DELIM = /["'`\s<>()=,;{}[\]|\\]/;
+
+/**
+ * BRIEF-K9 item 5 of B5 (K9 item 9): two shapes that are page text, not a credential. Anything else stays a hit.
+ * - An sk- slug that is a whole path segment of a URL or a path (`/news/sk-hynix-malaysia-memory-facility/`): the text
+ *   before it back to a quote or a space is a path (`/news/`, `https://host/news/`, `news/`) with no `?`, `#`, `&` or `=`,
+ *   the slug is lower-case words (2 to 12 words of at most 20 letters or digits) and the segment ends there (or
+ *   with `.html`). A token in a
+ *   query string, in JSON or script text, in an attribute that is not a path, or with an upper-case letter stays red.
+ * - A credential NAME as a bare word in the text of an HTML page (between tags, not in a script or style block, not in
+ *   an attribute) that no value follows (`GITHUB_TOKEN=...`, `GITHUB_TOKEN: abcd1234...`).
+ */
+export function pageText(id, text, index, len, file) {
+  if (id === 'sk-token') {
+    let a = index;
+    while (a > 0 && !DELIM.test(text[a - 1])) a -= 1;
+    const before = text.slice(a, index);
+    let b = index + len;
+    while (b < text.length && !DELIM.test(text[b])) b += 1;
+    const word = text.slice(index, b);
+    const slug = /^(sk(?:-[a-z0-9]{1,20}){2,12})(?:\.html?)?(?:\/[^?#&=]*)?(?:[?#].*)?$/.exec(word);
+    if (!slug || /[A-Z_]/.test(slug[1])) return false;
+    // K9 review: a word of 12 or more characters with letters and digits is a key in lower case, not a word of a title.
+    if (slug[1].split('-').some((x) => x.length >= 12 && /[a-z]/.test(x) && /[0-9]/.test(x))) return false;
+    return /^(?:https?:\/\/[A-Za-z0-9.-]+)?(?:\/?[A-Za-z0-9._~%-]+)*\/$/.test(before) && !/[?#&=]/.test(before);
+  }
+  if (NAME_IDS.has(id) && /\.html?$/i.test(file)) {
+    const lt = text.lastIndexOf('<', index);
+    const gt = text.lastIndexOf('>', index);
+    if (lt > gt) return false; // inside a tag: an attribute
+    const open = text.slice(0, index).toLowerCase();
+    for (const tag of ['script', 'style']) if (open.lastIndexOf(`<${tag}`) > open.lastIndexOf(`</${tag}`)) return false;
+    return !/^\s*[=:]\s*["']?[A-Za-z0-9_\-./+]{8,}/.test(text.slice(index + len, index + len + 200));
+  }
+  return false;
+}
+
 /** Every match in the output: [{ file, line, id, text }] (text stays in memory; it is never printed). */
 function matches(dir) {
   const out = [];
@@ -103,7 +141,7 @@ function matches(dir) {
           line += 1;
           from = k + 1;
         }
-        out.push({ file, line, id, text: m[0] });
+        if (!pageText(id, text, m.index, m[0].length, file)) out.push({ file, line, id, text: m[0] });
       }
     }
   }

@@ -13,7 +13,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { gitLs, isMain, readJsonOr, readTrust, result, ROOT, run, TRUST_REL, writeAtomic } from './lib.mjs';
+import { isMain, lintFiles, readJsonOr, readTrust, result, ROOT, run, TRUST_REL, writeAtomic } from './lib.mjs';
 
 export const CAPS_REL = 'tools/trust/ratchet-caps.json';
 const SELF_REL = 'tools/trust/ratchet.mjs';
@@ -52,10 +52,23 @@ export const BASELINES = {
   staticcheckBaseline: (root) => (readJsonOr(join(root, 'tools/lint/staticcheck-baseline.json'), { entries: [] }).entries ?? []).reduce((n, e) => n + (e.count ?? 1), 0),
 };
 
-export function sourceFiles(root = ROOT, extraSkip = []) {
-  const skips = extraSkip.map((g) => g.replace(/\/\*\*$/, '/'));
-  return gitLs(root).filter((f) => f !== SELF_REL && !SKIP.test(f) && !/\.min\.js$/.test(f)
-    && !skips.some((s) => f.startsWith(s)) && existsSync(join(root, f)));
+/** The counted files: the lint file list (lib.mjs lintFiles: tracked minus lint.ignore, BRIEF-K9 item 3) minus kit skips. */
+export function sourceFiles(root = ROOT, trust = readTrust(root)) {
+  return lintFiles(trust, root).files.filter((f) => f !== SELF_REL && !SKIP.test(f) && !/\.min\.js$/.test(f) && existsSync(join(root, f)));
+}
+
+/**
+ * BRIEF-K9 item 3: an ignore entry must not hide code by accident. One note per lint.ignore entry with the number of
+ * tracked files it leaves out; an entry that matches 0 tracked files is a finding (a typo, or code that moved).
+ */
+export function ignoreNotes(trust, root = ROOT) {
+  const notes = [];
+  const failures = [];
+  for (const { glob, count } of lintFiles(trust, root).perEntry) {
+    if (count === 0) failures.push(`ratchet: trust.json lint.ignore ${JSON.stringify(glob)} matches 0 tracked files: fix or remove the entry (an ignore entry must name files that exist)`);
+    else notes.push(`note  ratchet: trust.json lint.ignore ${JSON.stringify(glob)} leaves out ${count} tracked files (lint, baselines and counters)`);
+  }
+  return { notes, failures };
 }
 
 /** Count the counters of this repo. Returns { counts, files: { counter: [{ file, line, count }] } }. */
@@ -69,7 +82,7 @@ export function countEscapeHatches(trust, root = ROOT) {
   }
   const linePats = wanted.filter((k) => PATTERNS[k]);
   if (linePats.length) {
-    for (const rel of sourceFiles(root, trust.lint?.ignore ?? [])) {
+    for (const rel of sourceFiles(root, trust)) {
       if (!linePats.some((k) => PATTERNS[k].ext.test(rel))) continue;
       let text;
       try {
@@ -233,9 +246,11 @@ export async function runStep({ trust }) {
   const { counts, files } = countEscapeHatches(trust);
   const { failures, reminders } = compareCaps(counts, caps, files);
   const hist = capHistory(ROOT, caps, trust);
-  const notes = [...failures.map((f) => `ratchet: ${f.message}`), ...hist.failures, ...reminders.map((r) => `note  ratchet: ${r.message}`), ...hist.notes];
+  const ign = ignoreNotes(trust);
+  const notes = [...failures.map((f) => `ratchet: ${f.message}`), ...hist.failures, ...ign.failures, ...reminders.map((r) => `note  ratchet: ${r.message}`), ...hist.notes, ...ign.notes];
   const raised = hist.failures.length ? `, ${hist.failures.length} caps raised` : '';
-  return result(failures.length + hist.failures.length === 0, `${failures.length} above cap, ${reminders.length} below cap${raised}, ${Object.keys(counts).length} counters`, notes, { counts });
+  const empty = ign.failures.length ? `, ${ign.failures.length} ignore entries match 0 files` : '';
+  return result(failures.length + hist.failures.length + ign.failures.length === 0, `${failures.length} above cap, ${reminders.length} below cap${raised}${empty}, ${Object.keys(counts).length} counters`, notes, { counts });
 }
 
 if (isMain(import.meta)) {

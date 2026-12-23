@@ -13,7 +13,8 @@
 // trust.json build.env (optional, string values) is added to the build env; ${KIT_REPO_ROOT} is the repo's main tree.
 // The temp dir is always /tmp/trust-parity-XXXXXX (mode 700), never under $TMPDIR: a build that writes a path
 // relative to a symlinked node_modules (source maps) must hash the same for every caller (BRIEF-K2 item 8).
-// trust.json parity.node_modules: "symlink" (default) links each unit's node_modules into the temp dir; "hardlink"
+// trust.json parity.node_modules: "symlink" (default) links each unit's node_modules into the temp dir (an Astro unit:
+// one link per package, with no content store, so the order of a clean build is what counts, K9 review); "hardlink"
 // copies it with `cp -al` from its real folder (Turbopack, Next.js 16, refuses a node_modules symlink that points out
 // of the build folder) and removes the copy after the build. It refuses a source on another file system than /tmp.
 // A Next.js static export (dist mode, one _next/static/<id>/_buildManifest.js, an id of 16 or more characters): the
@@ -157,15 +158,31 @@ export function nodeModulesProblem(trust) {
   return `trust.json parity.node_modules is ${JSON.stringify(m)}: use "symlink" (the default) or "hardlink"`;
 }
 
-/** Put each unit's node_modules into the temp dir (a symlink, or a cp -al copy); each copy goes into `copies`. */
+// K9 review: Astro keeps its content store (data-store.json) in node_modules/.astro, and a build lists entries in the
+// order of that store. With the store of the checkout, two builds of one commit agreed although a clean build gave
+// another order (articles of one date, no second sort key). So a parity build starts with no store, and it never
+// writes into the checkout. The pictures in the cache (assets/) stay: a build with no network needs them.
+const ASTRO_STORE = /^data-store\.json/;
+
+/** node_modules of the checkout as one link per entry, with an own .astro folder that has no content store. */
+function linkWithoutStore(nm, dest) {
+  mkdirSync(join(dest, '.astro'), { recursive: true });
+  for (const name of readdirSync(nm)) if (name !== '.astro') symlinkSync(join(nm, name), join(dest, name));
+  const cache = join(nm, '.astro');
+  if (existsSync(cache)) for (const name of readdirSync(cache)) if (!ASTRO_STORE.test(name)) symlinkSync(join(cache, name), join(dest, '.astro', name));
+}
+
+/** Put each unit's node_modules into the temp dir (links, or a cp -al copy); each copy goes into `copies`. */
 function linkNodeModules(trust, tmp, copies, build = trust.build) {
   const mode = trust.parity?.node_modules ?? 'symlink';
+  const astro = new Set((trust.units ?? []).filter((x) => x.stack === 'astro').map((x) => x.dir));
   for (const u of new Set(['.', build?.cwd ?? '.', ...(trust.units ?? []).map((x) => x.dir)])) {
     const nm = join(ROOT, u, 'node_modules');
     const dest = join(tmp, u, 'node_modules');
     if (!existsSync(nm) || existsSync(dest)) continue;
     if (mode === 'symlink') {
-      symlinkSync(nm, dest);
+      if (astro.has(u) || existsSync(join(nm, '.astro'))) linkWithoutStore(realpathSync(nm), dest);
+      else symlinkSync(nm, dest);
       continue;
     }
     const src = realpathSync(nm);
@@ -175,6 +192,8 @@ function linkNodeModules(trust, tmp, copies, build = trust.build) {
     mkdirSync(dirname(dest), { recursive: true });
     copies.push(dest);
     const c = run('cp', ['-al', src, dest], { timeoutS: 900 });
+    const cache = join(dest, '.astro');
+    if (existsSync(cache)) for (const name of readdirSync(cache)) if (ASTRO_STORE.test(name)) rmSync(join(cache, name), { force: true });
     if (c.code !== 0) throw new Error(`cp -al ${src} ${dest} failed (exit ${c.code}): ${c.stderr.trim().split('\n').slice(-2).join(' | ')}`);
   }
 }

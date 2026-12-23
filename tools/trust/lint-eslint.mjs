@@ -8,7 +8,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
-import { globEscape, hostPath, isMain, readJsonOr, readTrust, relTo, result, ROOT, run, writeAtomic } from './lib.mjs';
+import { globEscape, hostPath, isMain, lintFiles, readJsonOr, readTrust, relTo, result, ROOT, run, writeAtomic } from './lib.mjs';
 
 export const SUPPRESSIONS_REL = 'tools/lint/eslint-suppressions.json';
 const CONFIG_REL = 'tools/lint/eslint.config.mjs';
@@ -170,7 +170,16 @@ export async function runStep({ trust }) {
   const sup = readJsonOr(join(ROOT, SUPPRESSIONS_REL), {});
   let stale = 0;
   let total = 0;
+  const outside = outsideLint(trust, sup);
+  if (outside.files.length) {
+    stale += outside.entries;
+    notes.push(`eslint: ${outside.entries} baseline entries of ${outside.files.length} files that the lint file list leaves out (trust.json lint.ignore, or not in git): ${outside.files.slice(0, 3).join(', ')}${outside.files.length > 3 ? ', ...' : ''}: run trust-kit record ${trust.repo?.name ?? '<repo>'} eslint (it removes them), and commit it (see trust-kit docs/RULES.md#baselines)`);
+  }
   for (const [file, rules] of Object.entries(sup)) {
+    if (outside.files.includes(file)) {
+      for (const r of Object.values(rules)) total += r.count;
+      continue;
+    }
     for (const [rule, { count }] of Object.entries(rules)) {
       total += count;
       const n = suppressed.get(`${file}\u0000${rule}`) ?? 0;
@@ -188,6 +197,17 @@ export async function runStep({ trust }) {
   const untracked = untrackedNote(await untrackedLintable(trust));
   if (untracked) notes.push(untracked);
   return result(ok, `${errors} errors, ${supCount} suppressed, ${stale} stale, ${results.length} files`, notes, { counts: { eslintSuppressions: total } });
+}
+
+/**
+ * BRIEF-K9 item 3: the suppression entries of files that the lint file list (lib.mjs lintFiles) does not hold: a file
+ * of trust.json lint.ignore, or a file that git no longer tracks. ESLint never lints them, so its prune keeps them.
+ */
+export function outsideLint(trust, sup, root = ROOT) {
+  const keep = new Set(lintFiles(trust, root).files);
+  const files = Object.keys(sup).filter((f) => !keep.has(f)).sort();
+  const entries = files.reduce((n, f) => n + Object.keys(sup[f] ?? {}).length, 0);
+  return { files, entries };
 }
 
 const UNTYPED = /was not found by the project service|not included in .*tsconfig|parserOptions\.project/;
@@ -238,6 +258,15 @@ export function record(trust = readTrust()) {
     JSON.parse(r.stdout);
   } catch {
     return { ok: false, message: `eslint failed while recording (exit ${r.code}): ${`${r.stderr}${r.stdout}`.trim().split('\n').slice(0, 3).join(' | ')}` };
+  }
+  // BRIEF-K9 item 3: the entries of files outside the lint file list go (ESLint's prune keeps them); never one more.
+  const sup = readJsonOr(file, {});
+  const outside = outsideLint(readTrust(), sup);
+  if (outside.files.length) {
+    const before = suppressionTotal();
+    for (const f of outside.files) delete sup[f];
+    writeAtomic(file, `${JSON.stringify(sup, null, 2)}\n`);
+    note += `; removed ${outside.entries} entries (${before - suppressionTotal()} findings) of ${outside.files.length} files that the lint file list leaves out (trust.json lint.ignore, or not in git)`;
   }
   const n = suppressionTotal();
   return { ok: true, message: `eslint: ${first ? 'recorded' : 'shrunk to'} ${n} suppressed findings in ${SUPPRESSIONS_REL}${note}` };

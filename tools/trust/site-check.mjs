@@ -29,7 +29,7 @@ function walk(dir, base = dir) {
 const lineAt = (text, index) => text.slice(0, index).split('\n').length;
 
 /** Check one site folder. files: paths relative to the folder. read(rel) gives the text. */
-export function checkSite({ files, read, label, host, noindexOk = [] }) {
+export function checkSite({ files, read, label, host, noindexOk = [], noindexPages = new Set(), serverRoute = () => false }) {
   const set = new Set(files);
   const exists = (p) => set.has(p);
   const resolves = (p) => {
@@ -37,6 +37,7 @@ export function checkSite({ files, read, label, host, noindexOk = [] }) {
     return exists(p) || exists(`${p}.html`) || exists(`${p}/index.html`);
   };
   const hits = [];
+  const noindexFound = new Set();
   const html = files.filter((f) => /\.html?$/i.test(f));
   for (const rel of html) {
     const text = read(rel);
@@ -58,7 +59,7 @@ export function checkSite({ files, read, label, host, noindexOk = [] }) {
         hits.push(`${shown}:${lineAt(text, m.index)} link ${raw} points outside the site folder: use a path inside it`);
         continue;
       }
-      if (!resolves(target === '.' ? '' : target)) hits.push(`${shown}:${lineAt(text, m.index)} link ${raw} does not resolve to a file in the site folder: fix the link or add the file (see trust-kit docs/RULES.md#site-check)`);
+      if (!resolves(target === '.' ? '' : target) && !serverRoute(`/${target === '.' ? '' : target}`)) hits.push(`${shown}:${lineAt(text, m.index)} link ${raw} does not resolve to a file in the site folder: fix the link or add the file (see trust-kit docs/RULES.md#site-check)`);
     }
     for (const m of text.matchAll(/<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
       const at = `${shown}:${lineAt(text, m.index)}`;
@@ -80,7 +81,8 @@ export function checkSite({ files, read, label, host, noindexOk = [] }) {
       }
     }
     for (const m of text.matchAll(/<meta\b[^>]*name\s*=\s*["'](?:robots|googlebot)["'][^>]*>/gi)) {
-      if (/noindex/i.test(m[0]) && !noindexOk.some((p) => rel === p || rel.startsWith(p))) {
+      if (/noindex/i.test(m[0])) noindexFound.add(rel);
+      if (/noindex/i.test(m[0]) && !noindexPages.has(rel) && !noindexOk.some((p) => rel === p || rel.startsWith(p))) {
         hits.push(`${shown}:${lineAt(text, m.index)} noindex in a production page: remove it, or list the path in trust.json site.noindex_ok with a reason`);
       }
     }
@@ -98,23 +100,103 @@ export function checkSite({ files, read, label, host, noindexOk = [] }) {
       }
     }
   }
-  return { hits, pages: html.length };
+  return { hits, pages: html.length, noindexFound };
+}
+
+const SOURCE_EXT = /\.(?:ts|js|mjs|mts|cjs|cts|astro|md|mdx|html)$/;
+
+/**
+ * BRIEF-K9 item 10: site.server_routes, the paths that a server (an Astro endpoint, a Worker) answers, not files of
+ * the build: an exact path (`/api/data/export/prices.csv`) or a prefix with `/` at the end (`/api/v1/chains/`, which
+ * also covers every path below it). Each must have a tracked source file under `<astro unit>/src/pages/` (a route file,
+ * an `index` file, or a `[param]` file), else it is a problem. Returns { match(path), problems }.
+ */
+export function serverRoutes(list, tracked, unitDir = '.') {
+  const problems = [];
+  const entries = [];
+  if (list === undefined) return { match: () => false, problems };
+  if (!Array.isArray(list)) return { match: () => false, problems: ['trust.json site.server_routes is not a list of paths'] };
+  const pagesDir = `${unitDir === '.' ? '' : `${unitDir}/`}src/pages/`;
+  const sources = [...tracked].filter((f) => f.startsWith(pagesDir) && SOURCE_EXT.test(f)).map((f) => f.slice(pagesDir.length));
+  const routeRe = (f) => new RegExp(`^/${f.replace(SOURCE_EXT, '').replace(/(^|\/)index$/, '').split('/').map((seg) => (/^\[\.\.\.[^\]]+\]$/.test(seg) ? '.*' : seg.replace(/\[[^\]]+\]/g, '\u0000').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('\u0000', '[^/]+'))).join('/')}/?$`.replace('//?$', '/?$'));
+  const res = sources.map(routeRe);
+  list.forEach((e, i) => {
+    const at = `trust.json site.server_routes[${i}]`;
+    if (typeof e !== 'string' || !e.startsWith('/') || e.split('/').includes('..') || /[*?[\]{}\s]/.test(e) || e === '/') {
+      problems.push(`${at} is not a path that starts with / (an exact path, or a prefix that ends with /; no wildcard, no ..): fix it`);
+      return;
+    }
+    const prefix = e.endsWith('/');
+    const rel = e.slice(1).replace(/\/$/, '');
+    const backed = prefix
+      ? sources.some((f) => f.startsWith(`${rel}/`) || f.replace(SOURCE_EXT, '') === rel) || res.some((r) => r.test(e) || r.test(e.slice(0, -1)))
+      : res.some((r) => r.test(e));
+    if (!backed) problems.push(`${at} ${e} has no tracked source file under ${pagesDir} (a route file, an index file or a [param] file): a route without a source is a broken link; fix the path or remove it`);
+    else entries.push({ e, prefix });
+  });
+  const match = (path) => entries.some(({ e, prefix }) => (prefix ? path === e.slice(0, -1) || path.startsWith(e) : path === e || path === `${e}/`));
+  return { match, problems };
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const longText = (x) => typeof x === 'string' && x.trim().length >= 10;
 
-/** site.noindex_ok: a path, or { path, reason } (BRIEF-K7 item 5). Returns { paths, problems }. */
-export function noindexPaths(list) {
-  const paths = [];
+const WILD = /[*?[\]{}]/;
+const badRel = (p) => p.startsWith('/') || p.split('/').includes('..') || WILD.test(p);
+
+/**
+ * BRIEF-K9 item 4: a page list from a tracked repo file: { from_file, key, path, reason }. `path` holds `{}` once; each
+ * text of the list `key` of the JSON file `from_file` gives one exact page. Fail closed: an untracked or missing file,
+ * bad JSON, a missing key, a value that is not a list of texts, and a list text with `..`, a leading `/` or a wildcard
+ * are problems. Returns { pages: Set, problems }.
+ */
+export function noindexFromFile(e, at, tracked, read) {
   const problems = [];
-  if (!Array.isArray(list)) return { paths, problems: ['trust.json site.noindex_ok is not a list of paths or { path, reason }'] };
+  const pages = new Set();
+  const shape = `{ "from_file": "<tracked JSON file>", "key": "<list key>", "path": "<page with {} once>", "reason": "<10 or more characters>" }`;
+  if (typeof e.from_file !== 'string' || !e.from_file || typeof e.key !== 'string' || !e.key || typeof e.path !== 'string' || e.path.split('{}').length !== 2 || !longText(e.reason)) {
+    return { pages, problems: [`${at} is not ${shape}: fix it`] };
+  }
+  if (badRel(e.from_file) || badRel(e.path.replace('{}', 'x'))) return { pages, problems: [`${at}: from_file and path must be repo-relative, with no "..", no leading "/" and no wildcard: fix it`] };
+  if (!tracked.has(e.from_file)) return { pages, problems: [`${at}: ${e.from_file} is not a tracked file of the repo: the page list must be in git (commit it, or fix the name)`] };
+  let data;
+  try {
+    data = JSON.parse(read(e.from_file));
+  } catch (error) {
+    return { pages, problems: [`${at}: ${e.from_file} is ${error.code === 'ENOENT' ? 'missing' : `not valid JSON (${String(error.message).split('\n')[0].slice(0, 80)})`}: fix it (the check fails closed)`] };
+  }
+  const list = data && typeof data === 'object' && !Array.isArray(data) ? data[e.key] : undefined;
+  if (list === undefined) return { pages, problems: [`${at}: ${e.from_file} has no key "${e.key}": fix the key (the check fails closed)`] };
+  if (!Array.isArray(list) || list.some((x) => typeof x !== 'string' || !x)) return { pages, problems: [`${at}: ${e.from_file} "${e.key}" is not a list of texts: fix it (the check fails closed)`] };
+  for (const x of list) {
+    if (badRel(x)) problems.push(`${at}: ${e.from_file} "${e.key}" holds ${JSON.stringify(x)}: a text with "..", a leading "/" or a wildcard names more than one page: fix it`);
+    else pages.add(e.path.replace('{}', x));
+  }
+  return { pages, problems };
+}
+
+/**
+ * site.noindex_ok: a path prefix, { path, reason } (BRIEF-K7 item 5), or a page list from a repo file (BRIEF-K9 item 4).
+ * Returns { paths, pages, lists, problems }: `pages` are exact pages, `lists` one { at, pages } per file entry.
+ */
+export function noindexPaths(list, { tracked = new Set(), read = () => { throw Object.assign(new Error('no reader'), { code: 'ENOENT' }); } } = {}) {
+  const paths = [];
+  const pages = new Set();
+  const lists = [];
+  const problems = [];
+  if (!Array.isArray(list)) return { paths, pages, lists, problems: ['trust.json site.noindex_ok is not a list of paths, { path, reason } or { from_file, key, path, reason }'] };
   list.forEach((e, i) => {
+    const at = `trust.json site.noindex_ok[${i}]`;
     if (typeof e === 'string' && e) paths.push(e);
-    else if (e && typeof e === 'object' && !Array.isArray(e) && typeof e.path === 'string' && e.path && longText(e.reason)) paths.push(e.path);
-    else problems.push(`trust.json site.noindex_ok[${i}] is not a path or { "path": "<page>", "reason": "<10 or more characters>" }: fix it`);
+    else if (e && typeof e === 'object' && !Array.isArray(e) && e.from_file !== undefined) {
+      const r = noindexFromFile(e, at, tracked, read);
+      problems.push(...r.problems);
+      for (const p of r.pages) pages.add(p);
+      lists.push({ at, file: e.from_file, pages: r.pages });
+    } else if (e && typeof e === 'object' && !Array.isArray(e) && typeof e.path === 'string' && e.path && longText(e.reason)) paths.push(e.path);
+    else problems.push(`${at} is not a path, { "path": "<page>", "reason": "<10 or more characters>" } or { "from_file", "key", "path", "reason" }: fix it`);
   });
-  return { paths, problems };
+  return { paths, pages, lists, problems };
 }
 
 /**
@@ -173,14 +255,27 @@ export async function runStep({ trust, full }) {
     label = (rel) => `${prefix}${rel}`;
   }
   if (!site.host) notes.push('note  site-check: trust.json site.host is not set, so the canonical host is not checked');
-  const noindex = noindexPaths(site.noindex_ok ?? []);
-  const found = checkSite({ files, read, label, host: site.host, noindexOk: noindex.paths });
+  const tracked = new Set(gitLs());
+  const noindex = noindexPaths(site.noindex_ok ?? [], { tracked, read: (rel) => readFileSync(join(ROOT, rel), 'utf8') });
+  const astroUnit = (trust.units ?? []).find((u) => u.stack === 'astro');
+  const routes = serverRoutes(site.server_routes, tracked, astroUnit?.dir ?? '.');
+  const found = checkSite({ files, read, label, host: site.host, noindexOk: noindex.paths, noindexPages: noindex.pages, serverRoute: routes.match });
+  // BRIEF-K9 item 4: a listed page that is not noindex, or that does not exist, is a note with a count (the site can be
+  // older or newer than the list); a noindex page that no entry lists stays a problem (above).
+  const have = new Set(files);
+  for (const l of noindex.lists) {
+    const missing = [...l.pages].filter((p) => !have.has(p));
+    const indexed = [...l.pages].filter((p) => have.has(p) && !found.noindexFound.has(p));
+    if (indexed.length) notes.push(`note  site-check: ${l.at} (${l.file}): ${indexed.length} listed pages are not noindex: ${indexed.slice(0, 3).join(', ')}${indexed.length > 3 ? ', ...' : ''}`);
+    if (missing.length) notes.push(`note  site-check: ${l.at} (${l.file}): ${missing.length} listed pages do not exist: ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ', ...' : ''}`);
+    notes.push(`note  site-check: ${l.at} (${l.file}): ${l.pages.size - missing.length - indexed.length} listed pages are noindex`);
+  }
   const { hits, notes: knownNotes, problems, known } = applyKnown(found.hits, site.known_problems);
   for (const h of hits) notes.push(`site-check: ${h}`);
-  for (const p of [...noindex.problems, ...problems]) notes.push(`site-check: ${p} (see trust-kit docs/RULES.md#site-check)`);
+  for (const p of [...noindex.problems, ...routes.problems, ...problems]) notes.push(`site-check: ${p} (see trust-kit docs/RULES.md#site-check)`);
   notes.push(...knownNotes);
   void full;
-  const bad = hits.length + noindex.problems.length + problems.length;
+  const bad = hits.length + noindex.problems.length + routes.problems.length + problems.length;
   return result(bad === 0, `${hits.length} problems, ${known ? `${known} known, ` : ''}${found.pages} pages`, notes);
 }
 

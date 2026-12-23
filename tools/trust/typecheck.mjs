@@ -5,11 +5,12 @@
 //
 //   node tools/trust/typecheck.mjs --record   create (first time) or shrink the baseline
 // Node built-ins only.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 
-import { baselineNotes, compareKeyed, entriesFromFindings, shrinkKeyed, total } from './baseline.mjs';
-import { hostPath, isMain, parseJsonc, readJsonOr, readTrust, result, ROOT, run, writeAtomic } from './lib.mjs';
+import { baselineNotes, compareWithPaths, entriesFromFindings, pathRekeys, shrinkKeyed, total } from './baseline.mjs';
+import { hostPath, isMain, parseJsonc, readJsonOr, readTrust, relFile, result, ROOT, rootForms, run, withRootToken, writeAtomic } from './lib.mjs';
 
 export const BASELINE_REL = 'tools/lint/typecheck-baseline.json';
 const DOC = 'tsc --noEmit errors that existed when trust-kit recorded this file. Keyed by file, TS code and message (no line numbers). Written only by trust-kit (init / record); never edit it by hand. It can only shrink.';
@@ -46,6 +47,14 @@ function isComposite(rel, depth = 0) {
   return ext.reverse().some((e) => typeof e === 'string' && e.startsWith('.') && isComposite(posix.normalize(posix.join(posix.dirname(rel), e.endsWith('.json') ? e : `${e}.json`)), depth + 1));
 }
 
+/** Does the tsconfig, through relative `extends`, extend a package (`@tsconfig/x`, `astro/tsconfigs/strict`)? */
+function extendsPackage(rel, depth = 0) {
+  const cfg = readCfg(rel);
+  if (!cfg || depth > 8) return false;
+  const ext = Array.isArray(cfg.extends) ? cfg.extends : cfg.extends ? [cfg.extends] : [];
+  return ext.some((e) => typeof e === 'string' && (!e.startsWith('.') || extendsPackage(posix.normalize(posix.join(posix.dirname(rel), e.endsWith('.json') ? e : `${e}.json`)), depth + 1)));
+}
+
 export function projectsOf(tsconfig, seen = new Set(), skipped = []) {
   if (seen.has(tsconfig)) return [];
   seen.add(tsconfig);
@@ -76,7 +85,7 @@ export function projectsOf(tsconfig, seen = new Set(), skipped = []) {
  * before each tsc run (telemetry off), so both give the same count. With no astro binary in node_modules: a note.
  * A sync that changes a file outside .astro/ is named in a note (the kit changes no product file itself).
  */
-function astroSync(u, notes) {
+function astroSync(u, notes, writes = []) {
   const bin = [u.dir, '.'].map((d) => join(ROOT, d, 'node_modules/.bin/astro')).find((p) => existsSync(p));
   if (!bin) {
     notes.push(`note  typecheck: ${u.dir}: no node_modules/.bin/astro, so astro sync did not run: the count can differ with and without .astro/ (install the dependencies)`);
@@ -87,6 +96,7 @@ function astroSync(u, notes) {
   const r = run(bin, ['sync'], { cwd: join(ROOT, u.dir), timeoutS: 300, env: { ...process.env, ASTRO_TELEMETRY_DISABLED: '1' } });
   if (r.code !== 0) notes.push(`note  typecheck: ${u.dir}: astro sync failed (exit ${r.code ?? 'none'}): ${`${r.stdout}${r.stderr}`.trim().split('\n').slice(-1)[0] ?? ''}`);
   const changed = [...status()].filter((l) => !before.has(l) && !/(^|\/)\.astro\//.test(l.slice(3)));
+  writes.push(...changed.map((l) => l.slice(3))); // repo code: verify names it in a note, not as a kit write (K9 item 2)
   if (changed.length) notes.push(`note  typecheck: ${u.dir}: astro sync changed ${changed.map((l) => l.slice(3)).join(', ')}: commit the file or git-ignore it`);
 }
 
@@ -95,38 +105,71 @@ export function runTsc(trust) {
   const findings = [];
   const problems = [];
   const notes = [];
+  const repoWrites = [];
   for (const u of trust.units.filter((x) => x.tsconfig)) {
     const tsc = tscFor(trust, u.dir);
     if (!existsSync(tsc.bin)) {
       problems.push(`typecheck: toolchain missing: ${tsc.dir}; run: ask the orchestrator to install the kit toolchains (host file toolchain_node)`);
       continue;
     }
-    if (u.stack === 'astro') astroSync(u, notes);
+    if (u.stack === 'astro') astroSync(u, notes, repoWrites);
     const skipped = [];
     for (const p of projectsOf(u.tsconfig, new Set(), skipped)) tscOne(tsc, p, findings, problems);
     if (skipped.length) notes.push(`note  typecheck: ${u.tsconfig} references ${skipped.length} composite projects (${skipped.join(', ')}): tsc -p cannot check them without their built references, so the kit does not check them (the repo's own tsc --build does)`);
   }
-  return { findings, problems, notes };
+  return { findings, problems, notes, repoWrites };
+}
+
+/**
+ * BRIEF-K9 item 2: a check never writes into the repo. `tsc --noEmit` writes a .tsbuildinfo file next to the tsconfig (or
+ * at its tsBuildInfoFile) when incremental or composite is on, also through `extends`. Measured with typescript 5.9:
+ * `--incremental false` stops it for incremental; a composite project refuses that (TS6379) and still writes, so a
+ * composite project gets `--tsBuildInfoFile` in a temp folder (the same check, the file outside the repo). A composite
+ * key in the extends of a package is read with `tsc --showConfig` first.
+ */
+const COMPOSITE_REFUSED = /error TS6379\b/;
+function tscRun(tsc, tsconfig) {
+  const base = [tsc.bin, '--noEmit', '-p', tsconfig, '--pretty', 'false'];
+  const inTemp = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'trust-tsc-'));
+    try {
+      return run(process.execPath, [...base, '--tsBuildInfoFile', join(dir, 'tsbuildinfo')], { timeoutS: 900 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  if (isComposite(tsconfig)) return inTemp();
+  // composite through the extends of a package, which the kit does not read: tsc --showConfig resolves it (a composite
+  // project refuses --incremental false with TS6379 AND still writes the file, so this must be known before the run).
+  if (extendsPackage(tsconfig)) {
+    const shown = run(process.execPath, [tsc.bin, '--showConfig', '-p', tsconfig], { timeoutS: 300 });
+    try {
+      if (JSON.parse(shown.stdout).compilerOptions?.composite === true) return inTemp();
+    } catch {
+      // no config shown: tsc reports the config error in the run below
+    }
+  }
+  const r = run(process.execPath, [...base, '--incremental', 'false'], { timeoutS: 900 });
+  return COMPOSITE_REFUSED.test(`${r.stdout}\n${r.stderr}`) ? inTemp() : r;
 }
 
 /** One tsc run (one tsconfig); findings of a referenced project carry its name. */
 function tscOne(tsc, { tsconfig, project }, findings, problems) {
-  const cfg = readFileSync(join(ROOT, tsconfig), 'utf8');
-  const args = [tsc.bin, '--noEmit', '-p', tsconfig, '--pretty', 'false'];
-  if (!/"composite"\s*:\s*true/.test(cfg) && !/"incremental"\s*:\s*true/.test(cfg)) args.push('--incremental', 'false');
-  const r = run(process.execPath, args, { timeoutS: 900 });
+  const r = tscRun(tsc, tsconfig);
   if (r.timedOut) {
     problems.push(`typecheck: tsc timed out on ${tsconfig}`);
     return;
   }
   let parsed = 0;
   const other = [];
+  const roots = rootForms();
   for (const line of `${r.stdout}\n${r.stderr}`.split('\n')) {
     const m = /^(.+?)\((\d+),(\d+)\): error (TS\d+): (.*)$/.exec(line);
     if (m) {
       parsed += 1;
-      const file = posix.normalize(m[1].replace(`${ROOT}/`, ''));
-      findings.push({ ...(project ? { project } : {}), file, line: Number(m[2]), code: m[4], message: m[5].trim() });
+      // BRIEF-K9 item 1: the repo root in a file name or a message (`typeof import("/x/repo/src/a")`) is one token.
+      const file = posix.normalize(relFile(m[1], roots));
+      findings.push({ ...(project ? { project } : {}), file, line: Number(m[2]), code: m[4], message: withRootToken(m[5].trim(), roots) });
     } else if (/^error TS\d+/.test(line) || /^.+: error TS\d+/.test(line)) other.push(line.trim());
   }
   if (other.length) problems.push(`typecheck: ${tsconfig}: config error: ${other[0]} (fix the tsconfig; see trust-kit docs/RULES.md#typecheck)`);
@@ -134,14 +177,14 @@ function tscOne(tsc, { tsconfig, project }, findings, problems) {
 }
 
 export async function runStep({ trust }) {
-  const { findings, problems, notes: skipNotes } = runTsc(trust);
-  if (problems.length) return result(false, `${problems.length} problems`, [...problems, ...skipNotes]);
+  const { findings, problems, notes: skipNotes, repoWrites } = runTsc(trust);
+  if (problems.length) return result(false, `${problems.length} problems`, [...problems, ...skipNotes], { repoWrites });
   const base = readJsonOr(join(ROOT, BASELINE_REL), null);
   if (!base) return result(false, 'baseline missing (1 file)', [`typecheck: ${BASELINE_REL} is missing: run trust-kit record ${trust.repo?.name} typecheck`]);
-  const cmp = compareKeyed(findings, base.entries ?? []);
+  const cmp = compareWithPaths(findings, base.entries ?? []);
   const notes = [...baselineNotes('typecheck', trust.repo?.name ?? '<repo>', cmp), ...skipNotes];
-  const ok = cmp.fresh.length === 0 && cmp.stale.length === 0;
-  return result(ok, `${findings.length} errors, baseline ${total(base.entries ?? [])}, ${cmp.fresh.length} new, ${cmp.stale.length} stale`, notes, { counts: { typecheckBaseline: total(base.entries ?? []) } });
+  const ok = cmp.fresh.length === 0 && cmp.stale.length === 0 && cmp.paths.length === 0;
+  return result(ok, `${findings.length} errors, baseline ${total(base.entries ?? [])}, ${cmp.fresh.length} new, ${cmp.stale.length} stale${cmp.paths.length ? `, ${cmp.paths.length} with a folder` : ''}`, notes, { counts: { typecheckBaseline: total(base.entries ?? []) }, repoWrites });
 }
 
 export function record(trust = readTrust()) {
@@ -149,9 +192,11 @@ export function record(trust = readTrust()) {
   if (problems.length) return { ok: false, message: problems.join('; ') };
   const file = join(ROOT, BASELINE_REL);
   const base = readJsonOr(file, null);
+  const rekeyed = base && !base.pending ? pathRekeys(findings, base.entries ?? []).length : 0;
   const entries = base && !base.pending ? shrinkKeyed(findings, base.entries ?? []) : entriesFromFindings(findings);
   writeAtomic(file, `${JSON.stringify({ _doc: DOC, total: total(entries), entries }, null, 2)}\n`);
-  return { ok: true, message: `typecheck: ${base ? 'shrunk to' : 'recorded'} ${total(entries)} errors in ${BASELINE_REL}` };
+  const paths = rekeyed ? `; ${rekeyed} entries now use the token <repo-root> instead of a checkout folder` : '';
+  return { ok: true, message: `typecheck: ${base ? 'shrunk to' : 'recorded'} ${total(entries)} errors in ${BASELINE_REL}${paths}` };
 }
 
 if (isMain(import.meta)) {

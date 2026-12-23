@@ -12,7 +12,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { buildEnv, buildEnvProblem, cleanEnv, gitHead, hubSafe, kitFilesNotCommitted, parseTestCounts, readTrust, ROOT, runGroup, writeAtomic } from './lib.mjs';
+import { buildEnv, buildEnvProblem, cleanEnv, gitHead, hubSafe, kitFilesIgnored, kitFilesNotCommitted, parseTestCounts, readJsonOr, readTrust, ROOT, run, runGroup, shownPath, writeAtomic } from './lib.mjs';
 
 const USAGE = 'usage: node tools/trust/verify.mjs [--full] [--step <name>]\n';
 // trust-kit init runs the fast verify before the owner commits the kit files: only init passes this flag.
@@ -20,6 +20,69 @@ const INIT_FLAG = '--kit-init-run';
 const FULL_ONLY = new Set(['build', 'output-scan']);
 const DEFAULT_TIMEOUT = { eslint: 900, typecheck: 900, tests: 1800, build: 1800, staticcheck: 900, 'go-vet': 600, ruff: 300 };
 const WRAP = ['unshare', '-n', '/bin/sh', '-c', '/usr/bin/ip link set lo up && exec "$0" "$@"'];
+
+/**
+ * BRIEF-K9 item 2: a check never writes into the repo. The tree state (`git status --porcelain --untracked-files=all`)
+ * before and after each step: a step of the kit that changed it fails with the file names, also in report mode. The
+ * tests, the build and a command step run repo code: their change is a note. Only the difference counts, so a tree
+ * that was dirty before stays usable. null when git status fails (no rule then).
+ */
+const REPO_CODE_KINDS = new Set(['tests', 'build', 'command']);
+export function treeState(root = ROOT) {
+  const r = run('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root, timeoutS: 120 });
+  if (r.code !== 0 || r.error) return null;
+  const parts = r.stdout.split('\0');
+  const lines = new Set();
+  for (let i = 0; i < parts.length; i += 1) {
+    const e = parts[i];
+    if (!e) continue;
+    if (/[RC]/.test(e.slice(0, 2))) {
+      lines.add(`${e} <- ${parts[i + 1]}`);
+      i += 1;
+    } else lines.add(e);
+  }
+  return lines;
+}
+
+/** The entries that differ: new or changed ones, and ones that are gone ("<entry> (now clean)"). */
+export function treeChanges(before, after) {
+  if (!before || !after) return [];
+  return [...[...after].filter((l) => !before.has(l)), ...[...before].filter((l) => !after.has(l)).map((l) => `${l} (now clean)`)];
+}
+const entryPath = (l) => l.slice(3).replace(/ \(now clean\)$/, '').replace(/ <- .*$/, '');
+
+/**
+ * K9 review: another process can write while a step runs: a publish commits an article, a data job rewrites its file.
+ * Such a change is a note, not a fault of the kit: a path that a commit made during the step holds, or a data file of
+ * deploy.dirty_ok or of a job (`writes`). A publish writes its files a moment before it commits them, so verify looks
+ * again for up to 5 s before it says that a kit step wrote a file. Returns { changes, others: Set of paths }.
+ */
+const COMMIT_WAIT_S = 5;
+async function settledChanges(tree0, head0, expected) {
+  for (let i = 0; ; i += 1) {
+    const changes = treeChanges(tree0, treeState());
+    const head = gitHead();
+    const others = new Set(expected);
+    if (head0 && head && head !== head0) {
+      const d = run('git', ['diff', '--name-only', '--no-renames', '-z', head0, head], { cwd: ROOT, timeoutS: 60 });
+      if (d.code === 0) for (const f of d.stdout.split('\0')) if (f) others.add(f);
+    }
+    if (i >= COMMIT_WAIT_S || changes.every((l) => others.has(entryPath(l)))) return { changes, others };
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+}
+
+/** The data files that jobs and other owners rewrite: deploy.dirty_ok of trust.json and `writes` of ops/jobs.json. */
+function dataFiles(trust) {
+  let jobs = [];
+  try {
+    jobs = readJsonOr(join(ROOT, 'ops/jobs.json'), {}).jobs;
+  } catch {
+    // a broken jobs file: the jobs step names it
+  }
+  const lists = [trust.deploy?.dirty_ok, ...(Array.isArray(jobs) ? jobs.map((j) => j?.writes) : [])];
+  return lists.flatMap((l) => (Array.isArray(l) ? l : [])).filter((f) => typeof f === 'string');
+}
 
 export function whenOf(name, step, trust) {
   if (step.when) return step.when;
@@ -176,7 +239,7 @@ export async function runStep(trust, name, step, full) {
     ok = true;
     summary = `${summary} (report mode)`;
   }
-  return { ok, summary: hubSafe(summary), notes, counts: res.counts, host: Boolean(res.host) };
+  return { ok, summary: hubSafe(summary), notes, counts: res.counts, host: Boolean(res.host), repoWrites: res.repo_writes ?? [] };
 }
 
 async function main(argv) {
@@ -212,7 +275,28 @@ async function main(argv) {
   const shown = new Set(); // a host file line is printed once, not once per step (BRIEF-K6 item 1)
   for (const [name, step] of chosen) {
     const t0 = Date.now();
+    const tree0 = treeState();
+    const head0 = gitHead();
     const res = await runStep(trust, name, step, opts.full || Boolean(opts.step));
+    const own = new Set(res.repoWrites ?? []);
+    // Repo code that a kit step runs on purpose (astro sync) is named by the step: a note, as for the tests.
+    const isRepoCode = (l) => REPO_CODE_KINDS.has(step.kind) || own.has(entryPath(l));
+    let changes = treeChanges(tree0, treeState());
+    let others = new Set();
+    if (!changes.every(isRepoCode)) ({ changes, others } = await settledChanges(tree0, head0, [...own, ...dataFiles(trust)]));
+    if (changes.length) {
+      const kit = changes.filter((l) => !isRepoCode(l) && !others.has(entryPath(l)));
+      const shown = (list) => list.slice(0, 10).map((l) => shownPath(l)).join(', ') + (list.length > 10 ? `, ... ${list.length - 10} more` : '');
+      const repoCode = changes.filter(isRepoCode);
+      const other = changes.filter((l) => !isRepoCode(l) && others.has(entryPath(l)));
+      if (other.length) res.notes.push(`note  tree: another process changed the repo during the step ${name}: ${shown(other)} (a commit, or a data file of deploy.dirty_ok or ops/jobs.json)`);
+      if (repoCode.length) res.notes.push(`note  tree: the step ${name} (repo code) changed the repo: ${shown(repoCode)}`);
+      if (kit.length) {
+        res.notes.push(`tree: the step ${name} changed the repo: ${shown(kit)}: a check must never write into the repo: if another process or a person wrote the file at that time, run verify again; else it is a kit fault: report it, then revert the file (see trust-kit docs/RULES.md#verify-writes)`);
+        res.ok = false;
+        res.summary = hubSafe(`${res.summary}, changed ${kit.length} files in the repo`);
+      }
+    }
     const seconds = Math.round((Date.now() - t0) / 100) / 10;
     for (const n of res.notes.slice(0, 60)) {
       if (n.startsWith('host: ') && shown.has(n)) continue;
@@ -229,12 +313,23 @@ async function main(argv) {
     const t0 = Date.now();
     const nc = kitFilesNotCommitted();
     const ok = nc.length === 0 || opts.initRun;
-    for (const f of nc.slice(0, 10)) process.stdout.write(`  ${opts.initRun ? 'note  ' : ''}kit-files: ${f} is not committed: commit the kit files (git add tools/trust tools/lint ops/jobs.json, then git commit)\n`);
+    const ignored = new Set(kitFilesIgnored());
+    for (const f of nc.slice(0, 10)) {
+      process.stdout.write(ignored.has(f)
+        ? `  ${opts.initRun ? 'note  ' : ''}kit-files: ${f} is ignored by git, so it is not committed: add !/${f} to .gitignore, then git add ${f} and commit (git check-ignore -v ${f} names the rule)\n`
+        : `  ${opts.initRun ? 'note  ' : ''}kit-files: ${f} is not committed: commit the kit files (git add tools/trust tools/lint ops/jobs.json AGENTS.md, then git commit)\n`);
+    }
     if (nc.length > 10) process.stdout.write(`  ... and ${nc.length - 10} more\n`);
     const summary = hubSafe(nc.length ? `${nc.length} kit files not committed${opts.initRun ? ' (init run)' : ''}` : '0 kit files not committed');
     const seconds = Math.round((Date.now() - t0) / 100) / 10;
     process.stdout.write(`${ok ? 'ok  ' : 'FAIL'}  kit-files  ${seconds} s  ${summary}\n`);
     results.push({ name: 'kit-files', ok, seconds, summary, noteCount: Math.min(nc.length, 10) });
+  }
+  // BRIEF-K9 item 5 (B5 16): a tests key that no step runs is a false green: verify says so with the repair.
+  if (!opts.step && Array.isArray(trust.tests?.argv) && trust.tests.argv.length && !all.some(([, s]) => s?.kind === 'tests')) {
+    process.stdout.write(`  tests-step: trust.json tests is set, but steps has no tests step, so no run uses it: run trust-kit init <repo> --stack ${trust.stack ?? '<stack>'} (it adds the step), or set tests to null\n`);
+    process.stdout.write('FAIL  tests-step  0 s  1 tests key with no step\n');
+    results.push({ name: 'tests-step', ok: false, seconds: 0, summary: '1 tests key with no step', noteCount: 1 });
   }
   // BRIEF-K8 item 7a: the package.json of the root and of each unit must parse (B7: an init wrote an invalid one, and
   // no fast step read it). No package.json: no row.

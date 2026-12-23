@@ -1,7 +1,7 @@
 // Shared helpers for the trust tools (written by trust-kit; do not edit, re-run `trust-kit init` to update).
 // Node built-ins only: these files run under the hub's minimal env.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9,6 +9,52 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const TRUST_REL = 'tools/trust/trust.json';
 export const RULES = 'trust-kit docs/RULES.md';
 const MB = 1024 * 1024;
+
+/**
+ * BRIEF-K9 item 1: a finding message can hold the absolute folder of the checkout (`typeof import("/x/repo/src/a")`),
+ * so a baseline made in one folder was red in every other one. Every message and file name of a stored finding has
+ * the repo root replaced with this one token before it becomes a key.
+ */
+export const ROOT_TOKEN = '<repo-root>';
+const PATH_CHAR = 'A-Za-z0-9._~-';
+const reEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The forms of the repo root: as given, its real path, and $PWD when it is a link to the same folder. Longest first. */
+export function rootForms(root = ROOT) {
+  const forms = new Set([root]);
+  let real = null;
+  try {
+    real = realpathSync(root);
+    forms.add(real);
+  } catch {
+    // a missing folder has only the form as given
+  }
+  const pwd = process.env.PWD;
+  if (pwd && real) {
+    try {
+      if (realpathSync(pwd) === real) forms.add(pwd);
+    } catch {
+      // $PWD is gone: not a form of the root
+    }
+  }
+  return [...forms].map((f) => f.replace(/\/+$/, '')).filter((f) => f.startsWith('/') && f.length > 1).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * The text with each repo root form replaced by ROOT_TOKEN. A root matches only as a whole path: no path character
+ * before it (`/b/a/repo` is another folder; `file:///a/repo` is the root) and none after it except `/` (`/a/repo-old/x` is another folder).
+ */
+export function withRootToken(text, roots = rootForms()) {
+  let t = String(text ?? '');
+  for (const r of [...roots].sort((a, b) => b.length - a.length)) t = t.replace(new RegExp(`(?<![${PATH_CHAR}])${reEscape(r)}(?![${PATH_CHAR}])`, 'g'), ROOT_TOKEN);
+  return t;
+}
+
+/** A file name of a finding: repo-relative when it is under the root (any form), else as it is (with the token). */
+export function relFile(file, roots = rootForms()) {
+  const t = withRootToken(file, roots);
+  return t.startsWith(`${ROOT_TOKEN}/`) ? t.slice(ROOT_TOKEN.length + 1) : t;
+}
 
 export function readTrust(root = ROOT) {
   const file = join(root, TRUST_REL);
@@ -140,21 +186,121 @@ export function gitLs(root = ROOT) {
   return r.stdout.split('\0').filter(Boolean);
 }
 
+/**
+ * One glob of trust.json lint.ignore as a RegExp, read as ESLint reads its ignores (a minimatch subset, relative to the
+ * repo root, dot files included): `**` crosses folders (`a/**` is the folder a and all below it), `*` and `?` stay in
+ * one folder, `[...]`, `{a,b}`, and a backslash makes the next character literal (init escapes folder names). A glob
+ * that ends in `/` is a folder: it covers every path below it.
+ */
+export function globRegExp(glob) {
+  let g = String(glob);
+  const folder = g.endsWith('/');
+  if (folder) g = g.slice(0, -1);
+  let re = '';
+  for (let i = 0; i < g.length; i += 1) {
+    const c = g[i];
+    if (c === '\\' && i + 1 < g.length) {
+      re += reEscape(g[i + 1]);
+      i += 1;
+    } else if (c === '*' && g[i + 1] === '*') {
+      const start = i === 0 || g[i - 1] === '/';
+      if (start && g[i + 2] === '/') {
+        re += '(?:[^/]*/)*';
+        i += 2;
+      } else if (start && i + 2 === g.length && re.endsWith('/')) {
+        re = `${re.slice(0, -1)}(?:/.*)?`;
+        i += 1;
+      } else {
+        re += '.*';
+        i += 1;
+      }
+    } else if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (c === '[') {
+      const end = g.indexOf(']', i + 2);
+      if (end < 0) re += '\\[';
+      else {
+        const body = g.slice(i + 1, end).replace(/[\\[\]]/g, '\\$&').replace(/^!/, '^');
+        re += `[${body}]`;
+        i = end;
+      }
+    } else if (c === '{') {
+      const end = g.indexOf('}', i);
+      if (end < 0) re += '\\{';
+      else {
+        re += `(?:${g.slice(i + 1, end).split(',').map(reEscape).join('|')})`;
+        i = end;
+      }
+    } else re += reEscape(c);
+  }
+  return new RegExp(`^${re}${folder ? '(?:/.*)?' : ''}$`);
+}
+
+/**
+ * BRIEF-K9 item 3: the ONE file list of the lint layers, for init, record, verify and the ratchet counters: the
+ * tracked files (git index) minus trust.json lint.ignore. A `!glob` entry takes files back (the last entry that matches
+ * decides). Returns { files, ignored, perEntry: [{ glob, count }] } (count: tracked files that the entry matches).
+ */
+export function lintFiles(trust, root = ROOT) {
+  const globs = Array.isArray(trust?.lint?.ignore) ? trust.lint.ignore.filter((x) => typeof x === 'string' && x) : [];
+  const rules = globs.map((glob) => ({ glob, neg: glob.startsWith('!'), re: globRegExp(glob.replace(/^!/, '')), count: 0 }));
+  const files = [];
+  const ignored = [];
+  for (const f of gitLs(root)) {
+    let out = false;
+    for (const r of rules) {
+      if (!r.re.test(f)) continue;
+      r.count += 1;
+      out = !r.neg;
+    }
+    (out ? ignored : files).push(f);
+  }
+  return { files, ignored, perEntry: rules.map(({ glob, count }) => ({ glob, count })) };
+}
+
 /** The kit paths that must be committed (BRIEF-K7 item 9). */
 export const KIT_PATHS = ['tools/trust', 'tools/lint', 'ops/jobs.json'];
 
+/** BRIEF-K9 item 6: the kit paths that must be in git, AGENTS.md (its kit block) included. */
+export const KIT_TRACKED = [...KIT_PATHS, 'AGENTS.md'];
+const TEMP_WRITE = /\.tmp-\d+$/; // writeAtomic's temp name while a kit tool writes
+
+/**
+ * The files that the kit writes (templates/common, the baselines, caps, allowlist and trust.json). test/k9.test.mjs
+ * checks the list against the templates folder.
+ */
+export const KIT_FILES = [
+  'AGENTS.md', 'ops/jobs.json',
+  ...['baseline.mjs', 'build-sources.mjs', 'deploy-guard.sh', 'deploy-info.mjs', 'deploy-wiring.mjs', 'go-lint.mjs', 'image-commit.sh',
+    'jobs-check.mjs', 'jobs-lib.mjs', 'lib.mjs', 'lint-eslint.mjs', 'lint-ruff.mjs', 'output-scan.mjs', 'parity.mjs', 'pins.mjs',
+    'public-paths.mjs', 'ratchet.mjs', 'site-check.mjs', 'step.mjs', 'typecheck.mjs', 'verify.mjs',
+    'trust.json', 'ratchet-caps.json', 'allowlist-pins.json'].map((f) => `tools/trust/${f}`),
+  ...['eslint.config.mjs', 'ruff.toml', 'eslint-suppressions.json', 'ruff-baseline.json', 'typecheck-baseline.json', 'staticcheck-baseline.json'].map((f) => `tools/lint/${f}`),
+];
+
+/**
+ * BRIEF-K9 item 6: the kit files that git ignores (a repo that ignores *.md): git add skips them, so they never land.
+ * Only the files that the kit writes count: another file that the owner keeps in tools/trust/ and ignores is no kit file.
+ */
+export function kitFilesIgnored(root = ROOT) {
+  const r = run('git', ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...KIT_TRACKED], { cwd: root, timeoutS: 60 });
+  const kit = new Set(KIT_FILES);
+  return r.code === 0 ? r.stdout.split('\0').filter((f) => f && !TEMP_WRITE.test(f) && kit.has(f)).sort() : [];
+}
+
 /**
  * BRIEF-K7 item 9: the kit files that are not in HEAD: untracked files (git does not ignore them) and files that are
- * staged but not committed. A tree whose kit files are not committed is no proof of what the repo holds.
+ * staged but not committed. A tree whose kit files are not committed is no proof of what the repo holds. BRIEF-K9 item
+ * 6: AGENTS.md counts too, and so do kit files that git ignores.
  */
 export function kitFilesNotCommitted(root = ROOT) {
   const split = (r) => (r.code === 0 ? r.stdout.split('\0').filter(Boolean) : []);
-  const others = split(run('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 }));
+  const others = split(run('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...KIT_TRACKED], { cwd: root, timeoutS: 60 }));
   const hasHead = run('git', ['rev-parse', '--verify', '-q', 'HEAD'], { cwd: root, timeoutS: 30 }).code === 0;
   const staged = split(hasHead
-    ? run('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=A', 'HEAD', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 })
-    : run('git', ['ls-files', '-z', '--', ...KIT_PATHS], { cwd: root, timeoutS: 60 }));
-  return [...new Set([...others, ...staged])].sort();
+    ? run('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=A', 'HEAD', '--', ...KIT_TRACKED], { cwd: root, timeoutS: 60 })
+    : run('git', ['ls-files', '-z', '--', ...KIT_TRACKED], { cwd: root, timeoutS: 60 }));
+  return [...new Set([...others, ...staged, ...kitFilesIgnored(root)])].sort();
 }
 
 /**
