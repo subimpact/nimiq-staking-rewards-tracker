@@ -11,13 +11,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
-import { gitLs, isMain, readJsonOr, readTrust, result, ROOT, withoutEchoText, writeAtomic } from './lib.mjs';
+import { gitLs, isMain, lintFiles, readJsonOr, readTrust, result, ROOT, withoutEchoText, writeAtomic } from './lib.mjs';
 
 export const ALLOW_REL = 'tools/trust/allowlist-pins.json';
 const FILES = /(\.(sh|bash|zsh|js|mjs|cjs|ts|mts|cts|json|jsonc|ya?ml)$)|(^|\/)(Makefile|GNUmakefile|Dockerfile)$/;
 const SKIP = /(^|\/)(node_modules|dist|\.astro|vendor)\/|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/;
 const NPX = 'npx';
 const LATEST = 'latest';
+const SHELL_OP = /^(\|\||&&|[;|&)])$/;
 const FLAGS_WITH_VALUE = new Set(['-p', '--package', '--prefix', '-c', '--call', '--cache', '--registry']);
 
 function deps(pkgFile) {
@@ -38,13 +39,16 @@ function nearestPkg(rel) {
 /** Parse every npx call on a line. Returns [{ tool, version, prefix }]. */
 export function npxCalls(line) {
   const calls = [];
-  const tokens = withoutEchoText(line).replace(/["'`;()&|]/g, ' ').split(/\s+/).filter(Boolean); // echo text is no call (K5 item 8a)
+  // echo text is no call (K5 item 8a). BRIEF-K11 item 4: a shell operator (||, &&, ;, |, &, a closing bracket, the
+  // line end) ends the command, so `$(command -v npx || echo /usr/bin/npx)` names npx and calls nothing; the operator
+  // stays a token of its own.
+  const tokens = withoutEchoText(line).replace(/(\|\||&&|[;|&)])/g, ' $1 ').replace(/["'`(]/g, ' ').split(/\s+/).filter(Boolean);
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i] !== NPX && !tokens[i].endsWith(`/${NPX}`)) continue;
     let prefix = null;
     let pkg = null;
     let j = i + 1;
-    while (j < tokens.length && tokens[j].startsWith('-')) {
+    while (j < tokens.length && tokens[j].startsWith('-') && !SHELL_OP.test(tokens[j])) {
       const t = tokens[j];
       if (t.includes('=')) {
         const [k, v] = t.split('=');
@@ -57,7 +61,7 @@ export function npxCalls(line) {
       }
       j += 1;
     }
-    const spec = pkg ?? tokens[j];
+    const spec = pkg ?? (SHELL_OP.test(tokens[j] ?? '') ? null : tokens[j]);
     // Only a real package spec counts (a JS identifier called npx, or prose, is not a call).
     if (!spec || !/^(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(@[\w.^~<>=*-]+)?$/.test(spec)) continue;
     const at = spec.lastIndexOf('@');
@@ -97,9 +101,13 @@ export function dataFiles(root = ROOT) {
 export function findHits(root = ROOT) {
   const hits = [];
   const tracked = gitLs(root);
+  // BRIEF-K11 item 4 (B9 5): lint.ignore counts here too (lib.mjs lintFiles: the git index minus lint.ignore), so
+  // third-party code that the owner left out is not scanned; the own package names still come from every tracked file.
+  const scanned = lintFiles(readJsonOr(join(root, 'tools/trust/trust.json'), {}), root);
+  hits.ignored = scanned.ignored.length;
   const data = dataFiles(root);
   let own = null;
-  for (const rel of tracked) {
+  for (const rel of scanned.files) {
     if (data.has(rel)) continue;
     if (!FILES.test(rel) || SKIP.test(rel) || /^tools\/(trust|lint)\//.test(rel) || !existsSync(join(root, rel))) continue; // kit-owned files are checked in the kit
     let text;
@@ -136,7 +144,9 @@ export async function runStep() {
   const used = new Set();
   const notes = [...dataFiles()].map((p) => `note  pins: ${p} is a declared data file (deploy.dirty_ok): not scanned`);
   let open = 0;
-  for (const h of findHits()) {
+  const hits = findHits();
+  if (hits.ignored) notes.push(`note  pins: trust.json lint.ignore leaves out ${hits.ignored} tracked files: not scanned`);
+  for (const h of hits) {
     const i = entries.findIndex((e) => e.path === h.file && h.text.includes(e.contains));
     if (i >= 0) {
       used.add(i);

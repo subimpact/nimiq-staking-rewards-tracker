@@ -101,6 +101,11 @@ export function unwired(trust, root = ROOT) {
     const head = text.split('\n').slice(0, 12);
     // The guard line near the top (init --wire-deploy); a --check or --record line is a poller line (rule below).
     if (head.some((l) => l.includes(MARK) && !l.trim().startsWith('#') && !/\s--(check|record)\b/.test(code(l)))) continue;
+    // BRIEF-K11 item 14: a client of the site deploy bridge (a request with X-Deploy-Token, not in a comment) is wired:
+    // the bridge runs the guard of the site (as init and doctor count it since K10).
+    // K11 review 6: not when the script also runs a deploy command itself (the bridge guards only its own deploy).
+    const lines = text.split('\n').map(code);
+    if (lines.some((l) => /X-Deploy-Token:/i.test(l)) && !lines.some((l) => DEPLOY.test(l))) continue;
     const why = pollerProblem(text);
     if (why === 'deploy script has no guard line') {
       out.push(`${f}:1 deploy script has no guard line: run trust-kit init <repo> --stack ${trust.stack} --wire-deploy (it refuses a dirty tree and a release that drops the live commit; a poller runs --check before and --record after its deploy; see trust-kit docs/RULES.md#deploy-wiring)`);

@@ -131,7 +131,9 @@ export function writeAtomic(file, text) {
 /** Synchronous run with a timeout; never throws. */
 export function run(cmd, args, { cwd = ROOT, timeoutS = 600, env = process.env, input } = {}) {
   const r = spawnSync(cmd, args, {
-    cwd, env, input, encoding: 'utf8', maxBuffer: 256 * MB, timeout: timeoutS * 1000, killSignal: 'SIGKILL',
+    // K11 review 11: `git status` and `git diff` refresh the index under .git/index.lock when they can; a publish job that
+    // runs `git add` at that moment fails. A check only reads, so it never takes that lock.
+    cwd, env: cmd === 'git' ? { ...env, GIT_OPTIONAL_LOCKS: '0' } : env, input, encoding: 'utf8', maxBuffer: 256 * MB, timeout: timeoutS * 1000, killSignal: 'SIGKILL',
   });
   return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', error: r.error, timedOut: r.error?.code === 'ETIMEDOUT' };
 }
@@ -273,7 +275,7 @@ export const KIT_FILES = [
   'AGENTS.md', 'ops/jobs.json',
   ...['baseline.mjs', 'build-sources.mjs', 'deploy-guard.sh', 'deploy-info.mjs', 'deploy-wiring.mjs', 'go-lint.mjs', 'image-commit.sh',
     'jobs-check.mjs', 'jobs-lib.mjs', 'lib.mjs', 'lint-eslint.mjs', 'lint-ruff.mjs', 'output-scan.mjs', 'parity.mjs', 'pins.mjs',
-    'public-paths.mjs', 'ratchet.mjs', 'site-check.mjs', 'step.mjs', 'typecheck.mjs', 'verify.mjs',
+    'public-paths.mjs', 'ratchet.mjs', 'site-check.mjs', 'step.mjs', 'tracked-out.mjs', 'typecheck.mjs', 'verify.mjs',
     'trust.json', 'ratchet-caps.json', 'allowlist-pins.json'].map((f) => `tools/trust/${f}`),
   ...['eslint.config.mjs', 'ruff.toml', 'eslint-suppressions.json', 'ruff-baseline.json', 'typecheck-baseline.json', 'staticcheck-baseline.json'].map((f) => `tools/lint/${f}`),
 ];
@@ -359,10 +361,25 @@ export function parseTestCounts(text) {
     const failed = f ? Number(f[1] ?? 0) + Number(f[2] ?? 0) : 0;
     return { passed: Number(ran[1]) - failed, failed };
   }
-  const plain = t.split('\n').map((l) => PLAIN.exec(l.trim())).filter(Boolean).at(-1);
-  if (plain) return { passed: Number(plain[1]), failed: Number(plain[2]) };
+  // BRIEF-K11 item 14 (B8 8): a plain line after a prefix text ("ALL CHECKS PASSED - 135 passed, 0 failed"), the
+  // "<n>/<total> passed, <m> failed" and "<n>/<total> checks passed" forms; a loop over files prints one line per file,
+  // so the plain lines add up. A last line that is the total of the lines before it (their sum, and a word such as
+  // "Total" or two or more lines before it) is not counted again (K11 review 5).
+  const lines = t.split('\n').map((l) => l.trim());
+  const plain = lines.map((l) => PLAIN.exec(l) ?? PLAIN_PREFIX.exec(l)).filter(Boolean);
+  if (plain.length) {
+    const sum = (list) => list.reduce((a, m) => ({ passed: a.passed + Number(m[1]), failed: a.failed + Number(m[2]) }), { passed: 0, failed: 0 });
+    const last = sum(plain.slice(-1));
+    const before = sum(plain.slice(0, -1));
+    const isTotal = last.passed === before.passed && last.failed === before.failed && (plain.length > 2 || /^\W*(?:grand |sub)?(?:total|all|sum|summary|overall|result)/i.test(plain.at(-1)[0]));
+    return isTotal ? last : sum(plain);
+  }
+  const slash = lines.map((l) => SLASH.exec(l)).filter(Boolean).at(-1);
+  if (slash) return { passed: Number(slash[1]), failed: slash[3] !== undefined ? Number(slash[3]) : Number(slash[2]) - Number(slash[1]) };
   return null;
 }
+const PLAIN_PREFIX = /^[A-Za-z][^\d]*?[\s:\u2014-]\s*(\d+) passed, (\d+) failed[=\s.-]*$/;
+const SLASH = /^(?:[A-Za-z][^\d]*?[\s:]\s*)?(\d+)\/(\d+) (?:checks |tests )?passed(?:, (\d+) failed)?[=\s.-]*$/;
 
 /** A summary the hub accepts: at most 120 chars, ^[A-Za-z0-9 ./:,()%=+-]+$, holds a digit. */
 export function hubSafe(text, fallbackCount = 1) {

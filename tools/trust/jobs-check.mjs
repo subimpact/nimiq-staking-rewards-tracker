@@ -2,7 +2,8 @@
 // jobs step (written by trust-kit): checks ops/jobs.json (schema trust-jobs/v1) against the job contract and
 // the live job sources. Per entry: the script exists; it is pinned; Python imports only the standard library
 // (or a pinned interpreter with == requirements); network calls have a time limit; it exits non-zero on
-// failure. Completeness: every live job that names the repo is listed, and a crontab one-shot is flagged.
+// failure. Completeness: every live job that names the repo is listed, and a crontab one-shot is flagged. In the ops
+// repo (OPS_OWNER, BRIEF-K11 item 1) every live job of our own that no list holds is a finding.
 // One owner per job (BRIEF-K5 item 1): a live job that another repo's ops/jobs.json lists is a note ("listed by
 // <repo>"), not a finding; a key that this list AND another list hold is a finding. Another list that does not
 // parse is a note here (BRIEF-K6 item 3: its owner repo fails on it); it can hide no job: its keys count as listed
@@ -59,8 +60,11 @@ function findingsOf(trust, root) {
     const by = listedBy(others, j.key);
     if (by.length) out.push(`${JOBS_REL}:0 ${j.key} is also listed by ${by.join(', ')}: one owner per job: remove it from one of the two lists`);
   }
-  const live = data.owner === OPS_OWNER ? scanOps(root) : scanLive(root, name);
-  const liveJobs = data.owner === OPS_OWNER ? live.map((j) => ({ key: j.key, name: j.name, ...(j.legacy ? { legacy: j.legacy } : {}) })) : live.live;
+  const ops = data.owner === OPS_OWNER;
+  const live = ops ? scanOps(root) : scanLive(root, name);
+  const liveJobs = ops ? live.map((j) => ({ key: j.key, name: j.name, hint: j.hint, ...(j.legacy ? { legacy: j.legacy } : {}) })) : live.live;
+  // BRIEF-K11 item 1: the ops repo sees every live job of the host; no dpkg: a package file cannot be told apart
+  if (ops && live.noDpkg) info.push(`note  jobs: no dpkg on this host (${live.noDpkg}): a unit or a cron.d file of a package cannot be told from our own, so each one counts as a live job of our own`);
   const legacyUsed = new Set(); // an old shared crontab key (before K2 item 5) stands for ONE of its lines
   for (const l of liveJobs) {
     if (!listed.has(l.key) && l.legacy && listed.has(l.legacy) && !legacyUsed.has(l.legacy)) {
@@ -70,14 +74,19 @@ function findingsOf(trust, root) {
     if (listed.has(l.key)) continue;
     const by = listedBy(others, l.key, l.legacy);
     if (by.length) info.push(`note  jobs: live job ${l.key} (${l.name}) names this repo and is listed by ${by.join(', ')}: no finding (one owner per job)`);
+    else if (ops) out.push(`${JOBS_REL}:0 live job ${l.key} (${l.name}) is in no job list: ${l.hint ?? 'no script path is known'}: add it to the list of its repo, or here (trust-kit jobs scan <repo> drafts the entry)`);
     else out.push(`${JOBS_REL}:0 live job ${l.key} (${l.name}) names this repo but is not in ${JOBS_REL}: add it (trust-kit jobs scan <repo> drafts the entry)`);
   }
   for (const o of live.oneShots ?? []) out.push(`${JOBS_REL}:0 ${o.key}: crontab line "${o.cadence}" has a fixed day and month: it fires again every year: remove the line or add a year guard`);
   const writes = new Set(data.jobs.flatMap((j) => j.writes ?? []));
   const dirty = run('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: root, timeoutS: 60 }).stdout.split('\n').filter(Boolean).map((l) => l.slice(3));
   const soft = [];
+  // BRIEF-K11 item 3: trust.json deploy.dirty_ok lists the data files that a job of ANOTHER owner rewrites (exact
+  // repo paths, as the deploy guard reads them): such a dirty file is a note, not a finding.
+  const dirtyOk = new Set((Array.isArray(trust.deploy?.dirty_ok) ? trust.deploy.dirty_ok : []).filter((p) => typeof p === 'string'));
   for (const d of dirty) {
-    if (!writes.has(d)) soft.push(`${d}:0 ${d} is a dirty tracked file and no ${JOBS_REL} entry lists it in writes: commit it, or add it to the writes of the job that rewrites it (then hub-entry puts it in dirty_ok)`);
+    if (!writes.has(d) && dirtyOk.has(d)) info.push(`note  jobs: ${d} is dirty and listed in trust.json deploy.dirty_ok (a data file of a job of another owner): no finding`);
+    else if (!writes.has(d)) soft.push(`${d}:0 ${d} is a dirty tracked file and no ${JOBS_REL} entry lists it in writes: commit it, or add it to the writes of the job that rewrites it (then hub-entry puts it in dirty_ok)`);
   }
   return { fatal: [], out, soft, info };
 }

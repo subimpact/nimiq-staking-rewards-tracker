@@ -1,6 +1,6 @@
 {
   "schema": "trust-kit/v1",
-  "kit": "8d4050e612a7bfde8350e4917f4f37074c7d9e60",
+  "kit": "68e0d012ce02eeff57a6d2d715df78c1e9f56823",
   "kitVersion": 1,
   "repo": {
     "name": "nimiq-staking-rewards-tracker",

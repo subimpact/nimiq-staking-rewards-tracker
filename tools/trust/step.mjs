@@ -24,6 +24,7 @@ export const KIND_MODULE = {
   'build-sources': 'build-sources.mjs',
   jobs: 'jobs-check.mjs',
   'output-scan': 'output-scan.mjs',
+  'tracked-out': 'tracked-out.mjs', // BRIEF-K11 item 8
 };
 
 async function main(argv) {

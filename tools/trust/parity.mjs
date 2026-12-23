@@ -11,8 +11,11 @@
 // without one parity refuses: BRIEF-K6 item 1).
 // The build runs in a temp dir, so the repo (and a tracked .astro/) is not touched. Node built-ins only.
 // trust.json build.env (optional, string values) is added to the build env; ${KIT_REPO_ROOT} is the repo's main tree.
-// The temp dir is always /tmp/trust-parity-XXXXXX (mode 700), never under $TMPDIR: a build that writes a path
-// relative to a symlinked node_modules (source maps) must hash the same for every caller (BRIEF-K2 item 8).
+// The build dir is always /tmp/trust-parity-<repo> (mode 700), never under $TMPDIR: a build that writes a path
+// relative to a symlinked node_modules (source maps) must hash the same for every caller (BRIEF-K2 item 8). BRIEF-K11
+// item 13 (B8 3): ONE fixed folder per repo (not a random name), so a build whose output depends on the absolute build
+// folder (webpack module ids of Next.js 15) hashes the same in every run; a lock file next to it (the pid inside) keeps
+// two parity runs of one repo apart, and a lock of a process that is gone is taken over.
 // trust.json parity.node_modules: "symlink" (default) links each unit's node_modules into the temp dir (an Astro unit:
 // one link per package, with no content store, so the order of a clean build is what counts, K9 review); "hardlink"
 // copies it with `cp -al` from its real folder (Turbopack, Next.js 16, refuses a node_modules symlink that points out
@@ -23,7 +26,7 @@
 // built from the archive in its dir, and its out is hashed and compared with its own baseline <repo>/unit-<name>.sha.
 // Without parity.units nothing changes.
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { buildEnv, buildEnvProblem, HostError, hostPath, isMain, readTrust, repoRoot, ROOT, run, writeAtomic } from './lib.mjs';
@@ -68,7 +71,9 @@ export function withoutKitLines(text) {
 export const KIT_GUARD_LINE = 'bash "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)/tools/trust/deploy-guard.sh" || exit 1';
 export const KIT_OLD_GUARD_LINES = ['bash "$(git rev-parse --show-toplevel)/tools/trust/deploy-guard.sh" || exit 1'];
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const GUARD_LINES = new RegExp(`^[ \\t]*(?:${[KIT_GUARD_LINE, ...KIT_OLD_GUARD_LINES].map(escapeRe).join('|')})(?:\\r?\\n|$)`, 'gm');
+// BRIEF-K11 item 7: init --wire-deploy writes `--target <name>` on the line when a repo has two or more wired scripts.
+const TARGET_FORM = escapeRe(KIT_GUARD_LINE).replace(escapeRe(' || exit 1'), '(?: --target [A-Za-z0-9._-]+)? \\|\\| exit 1');
+const GUARD_LINES = new RegExp(`^[ \\t]*(?:${[TARGET_FORM, ...KIT_OLD_GUARD_LINES.map(escapeRe)].join('|')})(?:\\r?\\n|$)`, 'gm');
 
 export function withoutGuardLines(text) {
   if (!text.includes('tools/trust/deploy-guard.sh')) return text;
@@ -235,8 +240,12 @@ export function buildRows(trust, build = trust.build) {
     if (probe.code !== 0) throw new Error(`trust.json parity.offline is true, but unshare -n does not work here (exit ${probe.code ?? 'none'}: ${`${probe.stderr}`.trim().split('\n')[0]}): run parity where it works (the orchestrator's namespace wrapper), or set parity.offline to false`);
     argv = [...OFFLINE_WRAP, ...argv];
   }
-  const tmp = mkdtempSync(PARITY_BASE);
+  const tmp = `${PARITY_BASE}${String(trust.repo?.name ?? 'repo').replace(/[^A-Za-z0-9]/g, '')}`;
+  const unlock = lockFolder(tmp);
   try {
+    // a folder that a stopped run left behind goes first (never through a link)
+    if (existsSync(tmp) || isLink(tmp)) rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(tmp, { mode: 0o700 });
     chmodSync(tmp, 0o700);
     const a = run('sh', ['-c', 'git archive --format=tar HEAD | tar -x -C "$0"', tmp], { timeoutS: 300 });
     if (a.code !== 0) throw new Error(`git archive failed: ${a.stderr.trim()}`);
@@ -257,6 +266,60 @@ export function buildRows(trust, build = trust.build) {
     return hashTree(out, { blank: p.blank ?? [], distKitLines: true, nextBuildId: true, tmpNames: [...new Set([tmp, realpathSync(tmp)])] });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+    unlock();
+  }
+}
+
+const isLink = (p) => {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+};
+
+/**
+ * BRIEF-K11 item 13: the lock of the fixed build folder: `<folder>.lock` holds the pid of the run. This run waits while
+ * another live run holds it (up to `waitS` seconds, then it stops with one line); a lock of a process that is gone is
+ * taken over. Returns the release function.
+ */
+export function lockFolder(dir, { waitS = Number(process.env.TRUST_PARITY_LOCK_WAIT_S ?? 1800) } = {}) {
+  const lock = `${dir}.lock`;
+  const until = Date.now() + waitS * 1000;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      return () => rmSync(lock, { force: true });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let pid = NaN;
+      try {
+        const text = readFileSync(lock, 'utf8');
+        if (!text && Date.now() < until) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100); // the other run writes its pid now
+          continue;
+        }
+        pid = Number.parseInt(text, 10);
+      } catch {
+        continue; // the other run released it just now
+      }
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid)) {
+        if (Date.now() >= until) throw new Error(`another parity run (pid ${pid}) builds in ${dir} (lock ${lock}): it did not end within ${waitS} s`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        continue;
+      }
+      rmSync(lock, { force: true }); // the run that held it is gone
+    }
   }
 }
 

@@ -12,8 +12,8 @@
 //   other lists      projects_dir (TRUST_PROJECTS_DIR)/*/ops/jobs.json, and the repos outside it: TRUST_EXTRA_REPOS
 //                    (a colon list of folders), else the hub config (hub_config, TRUST_HUB_CONFIG) checks.extra_repos
 //                    [{ name, path }], else none (BRIEF-K5 item 1)
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { hostPath, parseJsonc, run, withoutEchoText } from './lib.mjs';
 
@@ -279,14 +279,21 @@ export function workerCrons(root) {
  * Every live job that names the repo. Returns { jobs: [draft entries], live: [{ key, name, enabled }], oneShots: [...] }.
  * Draft entries hold only key, name, cadence, runs, timeout_s, timeout_by, output, report, writes, status.
  */
-export function scanLive(root, name, { owner = name } = {}) {
+export function scanLive(root, name, { owner = name, all = false } = {}) {
   const src = SRC();
   const paths = repoPaths(root, name);
   const jobs = [];
   const oneShots = [];
-  const add = (e) => {
-    if (!jobs.some((j) => j.key === e.key)) jobs.push(e);
+  const left = []; // BRIEF-K11 item 1 (all mode): units of our own that are no job (a boot unit), with the reason
+  const add = (e, hint = null) => {
+    if (jobs.some((j) => j.key === e.key)) return;
+    if (hint) Object.defineProperty(e, 'hint', { value: hint, enumerable: false });
+    jobs.push(e);
   };
+  // BRIEF-K11 item 1: in all mode (the ops repo) every cron.d file and systemd unit of our own counts, not only the
+  // ones that name the repo. "Our own" by rule: not a file that a distribution package owns (dpkg -S), not a snap
+  // unit, not a link into /usr/lib or /lib (a packaged unit) or to /dev/null (masked).
+  const own = all ? ownFiles(src) : null;
   // Hermes
   const hermes = readJson(src.hermesJobs)?.jobs ?? [];
   const map = readJson(src.cronMap);
@@ -318,16 +325,19 @@ export function scanLive(root, name, { owner = name } = {}) {
   if (existsSync(src.cronD)) {
     for (const f of readdirSync(src.cronD).sort()) {
       if (f.startsWith('.')) continue;
-      for (const c of parseCrontab(readText(join(src.cronD, f)), { userField: true })) cronEntries.push({ ...c, from: `cron.d/${f}` });
+      const mine = Boolean(own?.cronD.has(f));
+      for (const c of parseCrontab(readText(join(src.cronD, f)), { userField: true })) cronEntries.push({ ...c, from: `cron.d/${f}`, file: join(src.cronD, f), mine });
     }
   }
+  // K11 review 1: a script of our own in cron.hourly, cron.daily, cron.weekly or cron.monthly (run-parts) is a job too
+  for (const p of own?.periodic ?? []) add({ key: `crontab:cron.${p.period}/${p.name}`, name: p.name, cadence: `@${p.period}`, runs: p.path, output: 'silent-ok', report: { fields: [] }, writes: [], status: 'active' }, `it runs ${p.path}`);
   // Key: crontab:<label or script name>. When two lines share that key (one script, different arguments), each
   // gets crontab:<script>#<first non-flag argument> (BRIEF-K2 item 5); `legacy` is the old shared key, which an
   // ops/jobs.json from before K2 may still list for one of them.
   const cronHits = [];
   for (const c of cronEntries) {
     const info = crontabInfo(c);
-    const hit = namesRepo(info.names, paths) || (info.script && namesRepo(readText(info.script), paths));
+    const hit = (all && (c.from === 'crontab' || c.mine)) || namesRepo(info.names, paths) || (info.script && namesRepo(readText(info.script), paths));
     if (!hit) continue;
     const base = `crontab:${c.from === 'crontab' ? '' : `${c.from}#`}${info.label ?? (info.script ? basename(info.script) : 'line')}`;
     cronHits.push({ c, ...info, base });
@@ -338,7 +348,7 @@ export function scanLive(root, name, { owner = name } = {}) {
     const key = split ? `${base}#${arg ?? 'no-arg'}` : base;
     const entry = { key, name: label ?? (script ? `${basename(script)}${split && arg ? ` ${arg}` : ''}` : 'crontab line'), cadence: c.cadence, runs: script ? shownPath(script, paths) : null, output: 'silent-ok', report: { fields: [] }, writes: [], status: 'active' };
     if (split) Object.defineProperty(entry, 'legacy', { value: base, enumerable: false });
-    add(entry);
+    add(entry, `it runs ${script ?? 'a command with no script path'}${c.file ? ` (${c.file})` : ' (crontab)'}`);
     if (isYearlyOneShot(c)) oneShots.push({ key, cadence: c.cadence });
   }
   // systemd
@@ -347,7 +357,18 @@ export function scanLive(root, name, { owner = name } = {}) {
       const text = readText(join(src.systemd, unit));
       if (!text) continue;
       const { exec, runs, runs_note: runsNote } = systemdRuns(text, paths);
-      const hit = namesRepo(text, paths) || (exec && namesRepo(readText(exec), paths));
+      let hit = namesRepo(text, paths) || (exec && namesRepo(readText(exec), paths));
+      if (!hit && own?.units.has(unit)) {
+        // a live job: the unit is enabled, or an enabled timer, path or socket unit starts it (K11 review 2: also one with
+        // another name, Unit=); a unit with no such starter must run until it is stopped
+        const started = own.starts.has(unit);
+        if (!own.enabled.has(unit) && !started) continue;
+        if (!started && !isFile(join(src.systemd, unit.replace(/\.service$/, '.timer'))) && /^Type=oneshot\s*$/m.test(text)) {
+          left.push({ key: `systemd:${unit}`, why: 'a boot unit (Type=oneshot, no timer): it is no job and no service' });
+          continue;
+        }
+        hit = true;
+      }
       if (!hit) continue;
       const limit = /^(?:TimeoutStartSec|RuntimeMaxSec)=(\S+)/m.exec(text)?.[1];
       const cadence = systemdCadence(src.systemd, unit, text);
@@ -356,14 +377,93 @@ export function scanLive(root, name, { owner = name } = {}) {
         entry.timeout_s = seconds(limit);
         entry.timeout_by = `systemd ${/^(TimeoutStartSec|RuntimeMaxSec)=/m.exec(text)[1]}`;
       }
-      add(entry);
+      add(entry, `it runs ${runs ?? exec ?? 'no ExecStart'} (${join(src.systemd, unit)})`);
     }
   }
   // Worker crons in the repo
   for (const w of workerCrons(root)) {
     add({ key: `worker:${w.file}#${w.cron}`, name: `Worker cron ${w.cron}${w.env ? ` (env ${w.env})` : ''}`, cadence: w.cron, runs: w.main, contract: 'worker', output: 'silent-ok', report: { fields: [] }, writes: [], status: 'active' });
   }
-  return { jobs, oneShots, live: jobs.filter((j) => j.status !== 'paused').map((j) => ({ key: j.key, name: j.name, ...(j.legacy ? { legacy: j.legacy } : {}) })) };
+  return { jobs, oneShots, left, noDpkg: own?.noDpkg ?? null, live: jobs.filter((j) => j.status !== 'paused').map((j) => ({ key: j.key, name: j.name, ...(j.legacy ? { legacy: j.legacy } : {}) })) };
+}
+
+/**
+ * BRIEF-K11 item 1: the files of a distribution package. One `dpkg -S <path>...` call (env TRUST_DPKG names the binary;
+ * its output lines are `<pkg>[, <pkg>]: <path>`). Returns { owned: Set of paths, noDpkg: null or the binary that is
+ * missing }.
+ */
+export function packageFiles(list) {
+  const bin = process.env.TRUST_DPKG || 'dpkg';
+  if (!list.length) return { owned: new Set(), noDpkg: null };
+  const r = run(bin, ['-S', ...list], { timeoutS: 120 });
+  if (r.error || r.code === null) return { owned: new Set(), noDpkg: bin };
+  const owned = new Set();
+  for (const line of r.stdout.split('\n')) {
+    const m = /^([^\s:][^:]*): (\/.+)$/.exec(line);
+    if (m && !line.startsWith('diversion ')) owned.add(m[2]);
+  }
+  return { owned, noDpkg: null };
+}
+
+const PACKAGE_LINK = /^\/(?:usr\/)?lib\//;
+const linkTarget = (p) => {
+  try {
+    return lstatSync(p).isSymbolicLink() ? resolve(dirname(p), readlinkSync(p)) : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * BRIEF-K11 item 1: the cron.d files and systemd units of our own (by rule, not by name), and the enabled units (a
+ * link in a *.wants or *.requires folder of the systemd folder; read only, no systemctl).
+ */
+function ownFiles(src) {
+  const units = [];
+  const cronFiles = [];
+  if (existsSync(src.systemd)) {
+    for (const u of readdirSync(src.systemd).filter((x) => x.endsWith('.service')).sort()) {
+      if (u.startsWith('snap.') || u.includes('@.')) continue; // a snap unit; a template has no instance of its own
+      const target = linkTarget(join(src.systemd, u));
+      if (target && (target === '/dev/null' || PACKAGE_LINK.test(target))) continue;
+      units.push(u);
+    }
+  }
+  if (existsSync(src.cronD)) for (const f of readdirSync(src.cronD).sort()) if (!f.startsWith('.')) cronFiles.push(f);
+  // run-parts runs the executable files whose name holds only letters, digits, _ and -
+  const periodic = [];
+  for (const period of ['hourly', 'daily', 'weekly', 'monthly']) {
+    const dir = join(dirname(src.cronD), `cron.${period}`);
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (/^[\w-]+$/.test(name) && isFile(path) && statSync(path).mode & 0o111) periodic.push({ period, name, path });
+    }
+  }
+  const pkg = packageFiles([...units.map((u) => join(src.systemd, u)), ...cronFiles.map((f) => join(src.cronD, f)), ...periodic.map((p) => p.path)]);
+  const enabled = new Set();
+  if (existsSync(src.systemd)) {
+    for (const d of readdirSync(src.systemd).filter((x) => /\.(wants|requires)$/.test(x))) {
+      try {
+        for (const u of readdirSync(join(src.systemd, d))) enabled.add(u);
+      } catch {
+        // not a folder
+      }
+    }
+  }
+  const starts = new Set(); // the services that an enabled timer, path or socket unit starts
+  for (const u of enabled) {
+    if (!/\.(timer|path|socket)$/.test(u)) continue;
+    starts.add(/^(?:Unit|Service)=(\S+)/m.exec(readText(join(src.systemd, u)) ?? '')?.[1] ?? u.replace(/\.\w+$/, '.service'));
+  }
+  return {
+    starts,
+    periodic: periodic.filter((p) => !pkg.owned.has(p.path)),
+    units: new Set(units.filter((u) => !pkg.owned.has(join(src.systemd, u)))),
+    cronD: new Set(cronFiles.filter((f) => !pkg.owned.has(join(src.cronD, f)))),
+    enabled,
+    noDpkg: pkg.noDpkg,
+  };
 }
 
 /**
@@ -443,31 +543,43 @@ export function otherLists(root, name, { projectsDir = hostPath('projects_dir') 
 export const listedBy = (others, key, legacy) => others.lists.filter((l) => l.keys.has(key) || (legacy && l.keys.has(legacy))).map((l) => l.repo);
 
 /**
- * For the ops repo (OPS_OWNER): every enabled Hermes job that the cron map gives to no repo (owner ops), plus the crontab lines,
- * systemd units and Worker crons that name the repo (BRIEF-K5 item 1, B2 kit problem 2). The draft (lib/jobs.mjs)
- * leaves out a key that another repo lists; the jobs step says "listed by <repo>".
+ * For the ops repo (OPS_OWNER), BRIEF-K11 item 1: EVERY live job of the host, so that a job that no list holds is a
+ * finding here: each enabled Hermes job (also one that the cron map gives to a repo: the map is only a hint, kept in
+ * owner_hint), each crontab line, each line of an own file of the cron.d folder, and each own systemd timer job and long-running
+ * service (all mode of scanLive), plus the Worker crons of the repo. The draft (lib/jobs.mjs) leaves out a key that
+ * another repo lists; the jobs step says "listed by <repo>". Each entry has a non-enumerable `hint` (the map repo or
+ * the path) for the finding text.
  */
 export function scanOps(root = null) {
   const src = SRC();
   const map = readJson(src.cronMap);
-  const mappedIds = new Set(Object.values(map?.map ?? {}).flat());
+  const mapRepo = new Map();
+  for (const [repo, ids] of Object.entries(map?.map ?? {})) for (const id of Array.isArray(ids) ? ids : []) if (!mapRepo.has(id)) mapRepo.set(id, repo);
   const jobs = [];
   for (const j of readJson(src.hermesJobs)?.jobs ?? []) {
-    if (j.enabled === false || mappedIds.has(j.id)) continue;
+    if (j.enabled === false) continue;
     const scriptPath = hermesScriptPath(j.script, src);
-    jobs.push({ key: `hermes:${j.id}`, name: String(j.name ?? j.id).slice(0, 100), cadence: hermesCadence(j), runs: scriptPath, owner: 'ops', output: j.no_agent ? 'silent-ok' : 'report', report: { fields: [] }, writes: [], status: isOnce(j) ? 'one-shot' : 'active' });
+    const mapped = mapRepo.get(j.id);
+    const e = { key: `hermes:${j.id}`, name: String(j.name ?? j.id).slice(0, 100), cadence: hermesCadence(j), runs: scriptPath, owner: 'ops', ...(mapped ? { owner_hint: `the cron map gives it to ${mapped}` } : {}), output: j.no_agent ? 'silent-ok' : 'report', report: { fields: [] }, writes: [], status: isOnce(j) ? 'one-shot' : 'active' };
+    Object.defineProperty(e, 'hint', { value: mapped ? `the cron map gives it to ${mapped}` : scriptPath ? `it runs ${scriptPath}` : 'a Hermes job with no script (an agent prompt)', enumerable: false });
+    jobs.push(e);
   }
   let oneShots = [];
+  let left = [];
+  let noDpkg = null;
   if (root) {
-    const live = scanLive(root, OPS_OWNER);
-    for (const e of live.jobs.filter((x) => !x.key.startsWith('hermes:'))) {
+    const live = scanLive(root, OPS_OWNER, { all: true });
+    for (const e of live.jobs.filter((x) => !x.key.startsWith('hermes:') && x.status !== 'paused')) {
       const x = { ...e, owner: 'ops' };
       if (e.legacy) Object.defineProperty(x, 'legacy', { value: e.legacy, enumerable: false }); // the older shared crontab key
+      Object.defineProperty(x, 'hint', { value: e.hint ?? (e.runs ? `it runs ${e.runs}` : null), enumerable: false });
       jobs.push(x);
     }
     oneShots = live.oneShots;
+    left = live.left;
+    noDpkg = live.noDpkg;
   }
-  return Object.assign(jobs, { oneShots });
+  return Object.assign(jobs, { oneShots, left, noDpkg });
 }
 
 /** Shape check of ops/jobs.json. Returns a list of problems (strings). */
@@ -491,6 +603,7 @@ export function validateJobsFile(data, rel = 'ops/jobs.json') {
     if (!STATUSES.includes(j.status)) p.push(`${at}: status must be ${STATUSES.join(', ')}`);
     if (j.kind !== undefined && !KINDS.includes(j.kind)) p.push(`${at}: kind must be "service", "job" or "deploy" (default: "service" for a docker: key and for a systemd: key whose cadence starts with "service")`);
     if (j.module_dirs !== undefined && !(Array.isArray(j.module_dirs) && j.module_dirs.every((d) => typeof d === 'string' && isAbsolute(d)))) p.push(`${at}: module_dirs must be a list of absolute folders`);
+    if (j.installs_note !== undefined && !installsNote(j)) p.push(`${at}: installs_note must say in 10 or more characters why the job installs a package at run time, and how the version is checked`);
     if (j.writes_note !== undefined && typeof j.writes_note !== 'string') p.push(`${at}: writes_note must be a text (what the job publishes)`);
   });
   return p;
@@ -1122,6 +1235,8 @@ export function moduleDirFault(top, dirs) {
   return { found: false, problem: null };
 }
 
+const installsNote = (j) => typeof j.installs_note === 'string' && j.installs_note.trim().length >= 10;
+
 /** Check one entry against the job contract. Returns [{ file, line, message }] (and .notes: info lines). */
 export function checkEntry(entry, root, { paths = [root], liveRoot = null } = {}) {
   const found = [];
@@ -1159,7 +1274,9 @@ export function checkEntry(entry, root, { paths = [root], liveRoot = null } = {}
     const t = code[i].trim();
     if (t.startsWith('#') || t.startsWith('//') || !l.trim() || l.trim().startsWith('#')) return;
     const inst = installFault(t, { deploy: entry.kind === 'deploy', dirs: [dirname(abs), root] });
-    if (inst) out.push({ file: shown, line: i + 1, message: inst });
+    // K11 review 10: a job whose purpose is an install (a tool that updates itself to a verified release) says so
+    if (inst && installsNote(entry)) notes.push(`${shown}:${i + 1} installs packages at run time on purpose: ${entry.installs_note.trim()} [${label}]`);
+    else if (inst) out.push({ file: shown, line: i + 1, message: inst });
     if (/\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/.test(t)) out.push({ file: shown, line: i + 1, message: `pipes a download into a shell at run time: vendor or pin the script` });
     if (/@latest\b/.test(t)) out.push({ file: shown, line: i + 1, message: `uses @latest: pin the version` });
     else if (/\bnpx\s+(?:-\S+\s+)*[@\w][\w./-]*(?:\s|$)/.test(withoutEchoText(t)) && !/\bnpx\s+(?:-\S+\s+)*[@\w][\w./-]*@\d/.test(t)) out.push({ file: shown, line: i + 1, message: `npx with no version: pin it (npx <tool>@<version>)` });
@@ -1429,10 +1546,21 @@ function isMainCommand(s) {
 }
 
 /**
+ * K11 review 9: can this only statement of a script be a job on its own? Not when the file defines a function (the call
+ * of a function that hides its failures), not a plain message (echo with no file), and not exit, return, source or eval.
+ */
+function oneCommand(s, text) {
+  if (/^\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))/m.test(text)) return false;
+  if (/^(?:exit|return|source|eval|\.)(?:\s|$)/.test(s)) return false;
+  return isMainCommand(s) || /^(?:echo|printf)\s.*>\s*\/\S/.test(s.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""'));
+}
+
+/**
  * Shell: a finding unless (a) `set -e` (or -euo pipefail, -o errexit) comes before the first top-level command that is
  * not an assignment or a `set` line, at any line number, and no later `set +e` stays on to the end (an -e in the
  * shebang does not count: `bash <file>` does not read it), (b) the last top-level command is
- * `exec <cmd>`, or (c) the script ends `exit $<var>` and `<var>=$?` came straight after the main command.
+ * `exec <cmd>`, or (c) the script ends `exit $<var>` and `<var>=$?` came straight after the main command,
+ * or (d) the script runs ONE simple command only (its status is the exit code; no pipe, list, bracket or background, K11 review 9).
  * Returns null, or { line, message }.
  */
 export function shellExitFault(text) {
@@ -1446,6 +1574,8 @@ export function shellExitFault(text) {
     break;
   }
   const last = st.at(-1);
+  const only = st.filter((s) => !isAssignment(s.text) && !setTokens(s.text));
+  if (stays && only.length === 1 && only[0] === last && oneCommand(last.text, text) && !/^(?:if|for|while|until|case|function|\{|\(|!)|[|]|(?<![<>&])&(?![>&\d])|&&/.test(last.text.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""'))) return null;
   if (last && execsCommand(last.text)) return null;
   if (last && isTestCommand(last.text)) return null; // BRIEF-K7 item 3: the last test IS the exit code
   const ex = last && /^exit\s+"?\$\{?([A-Za-z_]\w*)\}?"?$/.exec(last.text);

@@ -239,7 +239,10 @@ export async function runStep(trust, name, step, full) {
     ok = true;
     summary = `${summary} (report mode)`;
   }
-  return { ok, summary: hubSafe(summary), notes, counts: res.counts, host: Boolean(res.host), repoWrites: res.repo_writes ?? [] };
+  // BRIEF-K11 item 14 (B10 4): the console line keeps the text as it is (a leading _ in a path); the report summary
+  // keeps the hub rule (its allowed characters have no _).
+  const text = String(summary ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 200);
+  return { ok, summary: hubSafe(summary), text, notes, counts: res.counts, host: Boolean(res.host), repoWrites: res.repo_writes ?? [] };
 }
 
 async function main(argv) {
@@ -264,7 +267,7 @@ async function main(argv) {
   let chosen;
   if (opts.step) {
     chosen = all.filter(([n]) => n === opts.step);
-    if (!chosen.length) {
+    if (!chosen.length && opts.step !== 'kit-files') { // BRIEF-K11 item 14: --step kit-files runs the implicit row
       process.stderr.write(`verify: no step "${opts.step}" in tools/trust/trust.json (steps: ${all.map(([n]) => n).join(', ')})\n`);
       return 2;
     }
@@ -304,12 +307,12 @@ async function main(argv) {
       process.stdout.write(`  ${n}\n`);
     }
     if (res.notes.length > 60) process.stdout.write(`  ... and ${res.notes.length - 60} more\n`);
-    process.stdout.write(`${res.ok ? 'ok  ' : 'FAIL'}  ${name}  ${seconds} s  ${res.summary}\n`);
+    process.stdout.write(`${res.ok ? 'ok  ' : 'FAIL'}  ${name}  ${seconds} s  ${res.text && hubSafe(res.text) === res.summary ? res.text : res.summary}\n`);
     results.push({ name, ok: res.ok, seconds, summary: res.summary, noteCount: res.notes.length }); // the full count (K5 item 8c)
     if (res.counts) counts = { ...counts, ...res.counts };
   }
   // BRIEF-K7 item 9: a kit file that is not committed fails verify (a green run must prove the committed repo).
-  if (!opts.step) {
+  if (!opts.step || (opts.step === 'kit-files' && !chosen.length)) {
     const t0 = Date.now();
     const nc = kitFilesNotCommitted();
     const ok = nc.length === 0 || opts.initRun;

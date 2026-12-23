@@ -7,7 +7,7 @@
 // Node built-ins only.
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, posix } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 
 import { baselineNotes, compareWithPaths, entriesFromFindings, pathRekeys, shrinkKeyed, total } from './baseline.mjs';
 import { hostPath, isMain, parseJsonc, readJsonOr, readTrust, relFile, result, ROOT, rootForms, run, withRootToken, writeAtomic } from './lib.mjs';
@@ -114,7 +114,7 @@ export function runTsc(trust) {
     }
     if (u.stack === 'astro') astroSync(u, notes, repoWrites);
     const skipped = [];
-    for (const p of projectsOf(u.tsconfig, new Set(), skipped)) tscOne(tsc, p, findings, problems);
+    for (const p of projectsOf(u.tsconfig, new Set(), skipped)) tscOne(tsc, p, findings, problems, notes);
     if (skipped.length) notes.push(`note  typecheck: ${u.tsconfig} references ${skipped.length} composite projects (${skipped.join(', ')}): tsc -p cannot check them without their built references, so the kit does not check them (the repo's own tsc --build does)`);
   }
   return { findings, problems, notes, repoWrites };
@@ -153,8 +153,55 @@ function tscRun(tsc, tsconfig) {
   return COMPOSITE_REFUSED.test(`${r.stdout}\n${r.stderr}`) ? inTemp() : r;
 }
 
+/**
+ * BRIEF-K11 item 2: a type check that cannot run is never a baseline. `tsc` (executeCommandLine,
+ * emitFilesAndReportErrors) reports the config file diagnostics, then the syntactic diagnostics; only when there are
+ * none, the option and the global diagnostics; and only when those are none too, the semantic diagnostics. So one
+ * syntactic, option or global diagnostic hides every type error of the project. The same flow, run through the
+ * typescript API of the same tsc, names these stoppers (kind, file, line, code). Returns { list } or { error }.
+ */
+const FLOW = String.raw`
+const ts = require(process.argv[1]);
+const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} };
+const cfg = ts.getParsedCommandLineOfConfigFile(process.argv[2], { noEmit: true }, host);
+if (!cfg) { console.log('[]'); process.exit(0); }
+const program = ts.createProgram({ rootNames: cfg.fileNames, options: cfg.options, projectReferences: cfg.projectReferences, configFileParsingDiagnostics: ts.getConfigFileParsingDiagnostics(cfg) });
+const out = [];
+const add = (kind, list) => { for (const d of list) out.push({ kind, file: d.file ? d.file.fileName : null, line: d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start).line + 1 : 0, code: 'TS' + d.code, message: ts.flattenDiagnosticMessageText(d.messageText, ' | ').split(' | ')[0] }); };
+const syn = program.getSyntacticDiagnostics();
+add('syntactic', syn);
+if (!syn.length) { add('option', program.getOptionsDiagnostics()); add('global', program.getGlobalDiagnostics()); }
+console.log(JSON.stringify(out));
+`;
+export function stoppers(tsc, tsconfig) {
+  const lib = join(dirname(dirname(tsc.bin)), 'lib/typescript.js');
+  if (!existsSync(lib)) return { error: `no ${lib}` };
+  const r = run(process.execPath, ['-e', FLOW, lib, join(ROOT, tsconfig)], { timeoutS: 900 });
+  try {
+    const roots = rootForms();
+    return { list: JSON.parse(r.stdout.trim().split('\n').pop()).map((d) => ({ ...d, file: d.file ? posix.normalize(relFile(d.file, roots)) : null })) };
+  } catch {
+    return { error: `the typescript API did not answer (exit ${r.code ?? 'none'}): ${`${r.stderr}`.trim().split('\n')[0] ?? ''}` };
+  }
+}
+
+/** The repair for a diagnostic that stops tsc before the semantic check (BRIEF-K11 item 2). */
+export function stopRepair(d, tsconfig) {
+  if (/Option 'baseUrl' is deprecated/.test(d.message)) return `remove baseUrl from ${d.file ?? tsconfig} and write each paths entry relative to the tsconfig ("@x/*": ["./src/x/*"]); ignoreDeprecations only hides the error until TypeScript 7`;
+  if (/is deprecated|has been removed/.test(d.message)) return `replace or remove the deprecated option in ${d.file ?? tsconfig}; ignoreDeprecations only hides the error until the next major version`;
+  if (d.kind === 'syntactic') return `fix the syntax error in ${d.file}`;
+  if (d.kind === 'global') return `fix lib, types or noLib in ${tsconfig} so that tsc finds the global types`;
+  return `fix the compiler option in ${d.file ?? tsconfig}`;
+}
+
+/** A solution file (`"files": []`, references, no include) checks no source file itself (projectsOf). */
+const isSolution = (tsconfig) => {
+  const cfg = readCfg(tsconfig);
+  return Boolean(cfg) && Array.isArray(cfg.files) && cfg.files.length === 0 && cfg.include === undefined && Array.isArray(cfg.references) && cfg.references.length > 0;
+};
+
 /** One tsc run (one tsconfig); findings of a referenced project carry its name. */
-function tscOne(tsc, { tsconfig, project }, findings, problems) {
+function tscOne(tsc, { tsconfig, project }, findings, problems, notes = []) {
   const r = tscRun(tsc, tsconfig);
   if (r.timedOut) {
     problems.push(`typecheck: tsc timed out on ${tsconfig}`);
@@ -174,6 +221,22 @@ function tscOne(tsc, { tsconfig, project }, findings, problems) {
   }
   if (other.length) problems.push(`typecheck: ${tsconfig}: config error: ${other[0]} (fix the tsconfig; see trust-kit docs/RULES.md#typecheck)`);
   else if (r.code !== 0 && parsed === 0) problems.push(`typecheck: tsc exit ${r.code} on ${tsconfig} with no parsed errors: ${`${r.stdout}${r.stderr}`.trim().split('\n')[0] ?? ''}`);
+  if (!parsed) return; // no finding: nothing stopped tsc (a stopper is itself an error), or the config error above
+  // BRIEF-K11 item 2: a finding in a tsconfig file, and each diagnostic that stops tsc before the semantic check, is
+  // never a finding to record: it is a problem (init, record and the step refuse it), with the repair.
+  const mine = findings.filter((f) => (f.project ?? null) === project);
+  const stop = stoppers(tsc, tsconfig);
+  const list = [...(stop.list ?? [])];
+  for (const f of mine) if (/\.json$/.test(f.file) && !list.some((d) => d.file === f.file && d.code === f.code)) list.push({ kind: 'tsconfig', file: f.file, line: f.line, code: f.code, message: f.message });
+  if (stop.error) notes.push(`note  typecheck: ${tsconfig}: the kit could not tell which errors stop tsc (${stop.error}); only a finding in a tsconfig file is refused`);
+  if (!list.length) return;
+  // A solution file checks no source file, so its stopper hides no type error: its references are checked on their own.
+  if (isSolution(tsconfig)) {
+    for (const d of list) notes.push(`note  typecheck: ${d.file ?? tsconfig}${d.line ? `:${d.line}` : ''} ${d.code} stops tsc in the solution file ${tsconfig}, which checks no source file (its references are checked on their own), so it hides no type error and may stay in the baseline; repair: ${stopRepair(d, tsconfig)}`);
+    return;
+  }
+  const hides = (d) => (d.kind === 'tsconfig' ? 'is a finding in a tsconfig file' : `is a ${d.kind} diagnostic: tsc stops before the semantic check, so it reports no type error of this project`);
+  for (const d of list) problems.push(`typecheck: ${tsconfig}: ${d.file ?? '(no file)'}${d.line ? `:${d.line}` : ''} ${d.code} ${hides(d)}; it is never a baseline entry: ${stopRepair(d, tsconfig)} (${d.message}; see trust-kit docs/RULES.md#typecheck)`);
 }
 
 export async function runStep({ trust }) {
@@ -192,10 +255,16 @@ export function record(trust = readTrust()) {
   if (problems.length) return { ok: false, message: problems.join('; ') };
   const file = join(ROOT, BASELINE_REL);
   const base = readJsonOr(file, null);
-  const rekeyed = base && !base.pending ? pathRekeys(findings, base.entries ?? []).length : 0;
-  const entries = base && !base.pending ? shrinkKeyed(findings, base.entries ?? []) : entriesFromFindings(findings);
+  // BRIEF-K11 item 2: a baseline that holds an entry of a tsconfig file that is no solution file was recorded while tsc
+  // stopped before the semantic check (a blind baseline, such as tsconfig.json TS5101): it is no baseline, so the first
+  // record after the repair records from zero.
+  const blind = base && !base.pending ? (base.entries ?? []).filter((e) => /\.json$/.test(e.file ?? '') && !isSolution(e.project ?? e.file)) : [];
+  const fresh = !base || base.pending || blind.length > 0;
+  const rekeyed = !fresh ? pathRekeys(findings, base.entries ?? []).length : 0;
+  const entries = !fresh ? shrinkKeyed(findings, base.entries ?? []) : entriesFromFindings(findings);
   writeAtomic(file, `${JSON.stringify({ _doc: DOC, total: total(entries), entries }, null, 2)}\n`);
   const paths = rekeyed ? `; ${rekeyed} entries now use the token <repo-root> instead of a checkout folder` : '';
+  if (blind.length) return { ok: true, message: `typecheck: the old baseline held ${blind.map((e) => `${e.file} ${e.code}`).join(', ')}, recorded while tsc stopped before the semantic check: recorded again from zero: ${total(entries)} errors in ${BASELINE_REL}` };
   return { ok: true, message: `typecheck: ${base ? 'shrunk to' : 'recorded'} ${total(entries)} errors in ${BASELINE_REL}${paths}` };
 }
 
